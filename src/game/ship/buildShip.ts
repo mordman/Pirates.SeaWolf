@@ -396,6 +396,9 @@ export interface ShipVisual {
   gunsStarboard: THREE.Object3D[];
   flag: THREE.Mesh;
   flagMat: THREE.ShaderMaterial;
+  /** Task 94: вымпел на топе фок-мачты (стримит по ветру) */
+  pennant?: THREE.Mesh;
+  pennantMat?: THREE.ShaderMaterial;
   dims: { length: number; beam: number; draft: number };
   outline: THREE.Vector2[];       // контур ватерлинии (для пены)
   masts: THREE.Object3D[];        // для ломания мачт
@@ -519,6 +522,11 @@ function sailMaterial(baseColor: number, panels = 9): THREE.ShaderMaterial {
       uBelly: { value: 0.5 },
       uFlutter: { value: 0.3 },
       uTime: { value: 0 },
+      // Task 94: свой сдвиг фазы трепета на парус (не синхронно) и
+      // какая кромка свободна: 0 — низ при v=0 (квадратный, рея сверху),
+      // 1 — шкаторина при v=1 (кливер/латинский)
+      uPhase: { value: Math.random() * 6.283 },
+      uFreeV: { value: 0 },
       uDamage: { value: 0 },
       uColor: { value: new THREE.Color(baseColor) },
       uSunDir: { value: new THREE.Vector3(0.4, 0.8, 0.3) },
@@ -534,7 +542,7 @@ function sailMaterial(baseColor: number, panels = 9): THREE.ShaderMaterial {
       uSeamsN: { value: panels }, // Task 82: полотнища по ширине
     },
     vertexShader: /* glsl */`
-      uniform float uBelly, uTime, uFurl, uFlutter;
+      uniform float uBelly, uTime, uFurl, uFlutter, uPhase, uFreeV;
       varying vec2 vUv;
       varying vec3 vN;
       varying float vDmgU;
@@ -549,22 +557,31 @@ function sailMaterial(baseColor: number, panels = 9): THREE.ShaderMaterial {
         // учётом ветра и степени постановки
         float belly = uBelly * sin(uv.x * 3.14159) * sin(uv.y * 3.14159)
                     * (0.72 + 0.28 * (1.0 - uv.y));
-        // трепет свободной кромки: две волны, сильнее при слабом пузе (флюктер)
-        float flut = uFlutter * (
-          sin(uv.x * 9.0 + uTime * 7.3) * 0.6 +
-          sin(uv.x * 17.0 - uTime * 11.7) * 0.4
-        ) * sin(uv.y * 3.14159) * (1.0 - uv.y * 0.75);
+        // Task 94: ТРЕПЕТ СВОБОДНЫХ КРОМОК — бегущие волны по полотну,
+        // амплитуда растёт к свободной кромке (шкоту) и к шкаторинам;
+        // прежде трепет был ≤6 см и глох у кромок — «парус не шевелится».
+        // uPhase — свой сдвиг на парус: полотнища не полощутся синхронно
+        float fv = mix(1.0 - uv.y, uv.y, uFreeV);
+        float freeEdge = pow(fv, 1.6);
+        float leech = pow(abs(uv.x - 0.5) * 2.0, 2.0) * (1.0 - uFreeV);
+        float env = uFlutter * (0.35 * sin(uv.y * 3.14159) + freeEdge * (0.65 + 0.85 * leech));
+        float a1 = uv.x * 8.0 + uv.y * 3.0 - uTime * 6.5 + uPhase;
+        float a2 = uv.x * 15.0 - uv.y * 5.0 - uTime * 9.3 + uPhase * 1.7;
+        float a3 = uv.y * 6.0 + uTime * 4.1 + uPhase * 0.6;
+        float flut = env * (sin(a1) * 0.55 + sin(a2) * 0.30 + sin(a3) * 0.15 * leech);
         float dz = belly + flut;
         p.z += dz;
-        // нормаль аналитически (по пуза) — с полным наклоном, чтобы
-        // выпуклость читалась и в освещении, а не только в силуэте.
-        // Task 82: В МИРОВЫЕ координаты (mat3(modelMatrix)) — прежде
-        // нормаль оставалась ЛОКАЛЬНОЙ, а солнце uSunDir мировое: при
-        // повёрнутом корабле свет/просвет падали «не туда», парус
+        // нормаль аналитически (пузо + ТРЕПЕТ) — с полным наклоном,
+        // чтобы выпуклость и рябь читались в освещении, а не только
+        // в силуэте. Task 82: В МИРОВЫЕ координаты (mat3(modelMatrix)) —
+        // прежде нормаль оставалась ЛОКАЛЬНОЙ, а солнце uSunDir мировое:
+        // при повёрнутом корабле свет/просвет падали «не туда», парус
         // висел тёмным силуэтом против солнца
         float dzu = uBelly * cos(uv.x * 3.14159) * 3.14159 * sin(uv.y * 3.14159);
         float dzv = uBelly * sin(uv.x * 3.14159) * 3.14159 * cos(uv.y * 3.14159);
-        vN = normalize(mat3(modelMatrix) * vec3(-dzu * 0.8, -dzv * 0.8, 1.0));
+        float dFu = env * (cos(a1) * 8.0 * 0.55 + cos(a2) * 15.0 * 0.30);
+        float dFv = env * (cos(a1) * 3.0 * 0.55 - cos(a2) * 5.0 * 0.30 + cos(a3) * 6.0 * 0.15 * leech);
+        vN = normalize(mat3(modelMatrix) * vec3(-dzu * 0.8 - dFu * 0.35, -dzv * 0.8 - dFv * 0.35, 1.0));
         // рифление: при uFurl парус собирается к рее/штагу
         p.y *= mix(1.0, 0.10, uFurl);
         p.x *= mix(1.0, 0.55, uFurl);
@@ -769,6 +786,51 @@ function flagMesh(kind: FlagKind): { mesh: THREE.Mesh; mat: THREE.ShaderMaterial
       uniform sampler2D uTex;
       varying vec2 vUv;
       void main() { gl_FragColor = texture2D(uTex, vUv); }
+    `,
+    side: THREE.DoubleSide,
+  });
+  const mesh = new THREE.Mesh(g, mat);
+  mesh.frustumCulled = false;
+  return { mesh, mat };
+}
+
+// ---------- вымпел (Task 94) ----------
+/** Длинный узкий вымпел на топе фок-мачты: сужается к концу,
+ *  стримит по ветру бегущей волной (uTime крутит Ship.updateVisual).
+ *  У пиратов — чёрный, у прочих — красный */
+function pennantMesh(kind: FlagKind): { mesh: THREE.Mesh; mat: THREE.ShaderMaterial } {
+  const len = 3.4, hgt = 0.42;
+  const g = new THREE.PlaneGeometry(len, hgt, 14, 2);
+  g.translate(len / 2, 0, 0); // крепление у древка (x=0)
+  const p = g.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < p.count; i++) {
+    const f = p.getX(i) / len;
+    p.setY(i, p.getY(i) * (1 - f * 0.88) - f * f * 0.12);
+  }
+  const pirate = kind === 'pirate' || kind === 'pirateRed' || kind === 'jollyCrown' || kind === 'blackplain';
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uColor: { value: new THREE.Color(pirate ? 0x14100c : 0xa3362c) },
+    },
+    vertexShader: /* glsl */`
+      uniform float uTime;
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        vec3 p = position;
+        float f = uv.x;
+        p.z += (sin(f * 7.0 - uTime * 8.0) * 0.16 + sin(f * 13.0 - uTime * 12.5) * 0.07) * f;
+        p.y += sin(f * 4.0 - uTime * 5.5) * 0.06 * f;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */`
+      uniform vec3 uColor;
+      varying vec2 vUv;
+      void main() {
+        gl_FragColor = vec4(uColor * (0.82 + 0.18 * vUv.y), 1.0);
+      }
     `,
     side: THREE.DoubleSide,
   });
@@ -2687,6 +2749,8 @@ export interface Rigging {
 function buildRigging(P: ShipPreset, masts: { z: number; h: number }[], bowspritTip: THREE.Vector3,
   pinRopes?: { mast: number; ends: { a: THREE.Vector3; b: THREE.Vector3 }[] }): Rigging {
   const meta: RigLine[] = [];
+  // Task 96: юферсы (диски) запекаются в объёмный меш СВОЕЙ мачты
+  const deadeyes: { mi: number; p: THREE.Vector3; e: THREE.Euler }[] = [];
   const L = P.length;
   const addLine = (mast: number, a: THREE.Vector3, b: THREE.Vector3) => {
     meta.push({ mast, a, b });
@@ -2712,6 +2776,19 @@ function buildRigging(P: ShipPreset, masts: { z: number; h: number }[], bowsprit
         const b = new THREE.Vector3(0, m.h * (0.56 + k * 0.10), m.z);
         shrouds.push({ a, b });
         addLine(mi, a.clone(), b.clone());
+        // Task 96: ЮФЕРСЫ + ТАЛИ у основания ванты: пара деревянных
+        // дисков на тросе и три короткие перемычки-ланьярда (<0.4 м —
+        // только линии, без объёмного дубля); диски — в меш мачты
+        const dDir = new THREE.Vector3().subVectors(b, a).normalize();
+        const dE = new THREE.Euler().setFromQuaternion(
+          new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dDir));
+        const dPerp = new THREE.Vector3(-dDir.z, 0, dDir.x).normalize();
+        const d1 = a.clone().addScaledVector(dDir, 0.12);
+        const d2 = a.clone().addScaledVector(dDir, 0.44);
+        deadeyes.push({ mi, p: d1, e: dE }, { mi, p: d2, e: dE });
+        for (const t of [-0.09, 0, 0.09]) {
+          addLine(mi, d1.clone().addScaledVector(dPerp, t), d2.clone().addScaledVector(dPerp, -t));
+        }
       }
       for (let k = 0; k < 3; k++) {
         for (let f = 0.18; f <= 0.80; f += 0.082) {
@@ -2731,6 +2808,16 @@ function buildRigging(P: ShipPreset, masts: { z: number; h: number }[], bowsprit
     for (const side of [-1, 1]) {
       addLine(mainIdx, new THREE.Vector3(0, main.h * 0.8, main.z),
         new THREE.Vector3(side * (profS.w + 0.1), profS.bulwark + 0.04, zStern));
+    }
+  }
+  // Task 96: БУШПРИТНЫЙ ТАКЕЛАЖ — бобстей (вниз к форштевню) и
+  // боковые ванты бушприта к бортам; рвутся с фок-мачтой (mast 0)
+  {
+    const profB = hullProfile(0.72, P);
+    addLine(0, bowspritTip.clone(), new THREE.Vector3(0, 0.3, L * 0.485));
+    for (const side of [-1, 1]) {
+      addLine(0, bowspritTip.clone(),
+        new THREE.Vector3(side * (profB.w + 0.1), profB.bulwark + 0.04, L * 0.34));
     }
   }
   // концы с нагельных планок квартердека — к СВОЕЙ мачте
@@ -2761,6 +2848,13 @@ function buildRigging(P: ShipPreset, masts: { z: number; h: number }[], bowsprit
     const r = len < 2.2 ? 0.013 : 0.033;
     bakeInto(perMast[l.mast], new THREE.BoxGeometry(r * 2, len, r * 2), cRope,
       (l.a.x + l.b.x) / 2, (l.a.y + l.b.y) / 2, (l.a.z + l.b.z) / 2, e);
+  }
+  // Task 96: юферсы — деревянные диски в объёмном мешке своей мачты
+  // (snapRigging прячет меш целиком — юферсы падают вместе с вант)
+  const cDeadeye = new THREE.Color(0x4a3826);
+  for (const d of deadeyes) {
+    bakeInto(perMast[d.mi], new THREE.CylinderGeometry(0.15, 0.15, 0.1, 8),
+      cDeadeye, d.p.x, d.p.y, d.p.z, d.e);
   }
   // Task 82: пеньковый трос — тугое волокно: микрорельеф + блик на
   // солнце (roughness 0.55; прежде 0.92 — «провода без блеска», VLM)
@@ -3005,7 +3099,9 @@ export function buildShip(P: ShipPreset, opts?: { boatCount?: number; planking?:
   const sails: SailInfo[] = [];
   const addSquareSail = (mastIndex: number, level: number, width: number, height: number, setAt: number) => {
     const md = mastDefs[mastIndex];
-    const g = new THREE.PlaneGeometry(width, height, 16, 11);
+    // Task 94: сетка плотнее (16×11 → 20×14) — бегущая волна трепета
+    // глаже на больших полотнах
+    const g = new THREE.PlaneGeometry(width, height, 20, 14);
     g.translate(0, -height / 2, 0); // верхняя кромка у реи
     // Task 82: полотнища ~55 см — число швов пропорционально ширине
     const mat = sailMaterial(P.colors.sail, Math.max(5, Math.round(width / 0.55)));
@@ -3021,6 +3117,22 @@ export function buildShip(P: ShipPreset, opts?: { boatCount?: number; planking?:
     const yard = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, width * 0.99, 5), woodMat);
     yard.rotation.z = Math.PI / 2;
     pivot.add(yard);
+    // Task 96: ТОПЕНАНТЫ (от ноков реи к топу мачты) + БЛОКИ у ноков —
+    // потомки pivot: брасопка поворачивает их вместе с реей, при ломе
+    // мачты пивот съезжает к пню и топенанты уходят с ним
+    const liftTop = md.h * (1 - level) - 0.05;
+    const liftGeo = new THREE.BufferGeometry();
+    liftGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([
+      -width * 0.49, 0.06, 0, 0, liftTop, 0,
+      width * 0.49, 0.06, 0, 0, liftTop, 0,
+    ]), 3));
+    pivot.add(new THREE.LineSegments(liftGeo,
+      new THREE.LineBasicMaterial({ color: 0x241c12, transparent: true, opacity: 0.8 })));
+    for (const s of [-1, 1]) {
+      const block = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.22, 0.12), darkMat);
+      block.position.set(s * width * 0.49, -0.14, 0);
+      pivot.add(block);
+    }
     mesh.position.set(0, 0, -0.25);
     pivot.add(mesh);
     attachRig(mastIndex, pivot, y + 0.05);
@@ -3051,7 +3163,7 @@ export function buildShip(P: ShipPreset, opts?: { boatCount?: number; planking?:
     const H = { x: 0, y: 0 };
     const T = { x: yLen, y: -drop * 0.62 };        // нижний конец рея — вперёд и вниз
     const C = { x: -yLen * aftFrac, y: -drop };     // шкотовый угол — к корме
-    const NU = 14, NV = 9;
+    const NU = 18, NV = 12;
     const pos: number[] = [], uvs: number[] = [], idx: number[] = [];
     for (let i = 0; i <= NU; i++) {
       const u = i / NU;
@@ -3080,6 +3192,7 @@ export function buildShip(P: ShipPreset, opts?: { boatCount?: number; planking?:
     // в локалях меша +X -> нос после поворота меша на -90° вокруг Y
     const yardLenM = Math.hypot(T.x - H.x, T.y - H.y);
     mat.uniforms.uAspect.value = Math.max(0.3, (yardLenM + Math.abs(C.x)) / Math.max(1, drop));
+    mat.uniforms.uFreeV.value = 1; // свободная шкаторина при v=1
     const mesh = new THREE.Mesh(g, mat);
     mesh.rotation.y = -Math.PI / 2; // локальный +X -> нос, «пузо» -> борт
     mesh.frustumCulled = false;
@@ -3155,7 +3268,7 @@ export function buildShip(P: ShipPreset, opts?: { boatCount?: number; planking?:
     // локальная система: X = −мирZ (продольная), Y = мирY, Z = мирX (пузо вбок)
     const a = { x: -(tip.z - head.z), y: tip.y - head.y };
     const b = { x: -(foot.z - head.z), y: foot.y - head.y };
-    const NU = 12, NV = 8;
+    const NU = 16, NV = 10;
     const pos: number[] = [], uvs: number[] = [], idx: number[] = [];
     for (let i = 0; i <= NU; i++) {
       const u = i / NU;
@@ -3183,6 +3296,7 @@ export function buildShip(P: ShipPreset, opts?: { boatCount?: number; planking?:
     // Task 82: полотнища по нижней шкаторине кливера
     const mat = sailMaterial(P.colors.sail, Math.max(4, Math.round(Math.hypot(b.x, b.y) / 0.55)));
     mat.uniforms.uAspect.value = Math.max(0.3, Math.hypot(a.x, a.y) / Math.max(1, Math.hypot(b.x, b.y)));
+    mat.uniforms.uFreeV.value = 1; // свободная шкаторина при v=1
     const mesh = new THREE.Mesh(g, mat);
     mesh.position.set(head.x, head.y, head.z - mastZ);
     mesh.rotation.y = Math.PI / 2; // локальный Z (пузо) -> мир X (борт)
@@ -3235,6 +3349,12 @@ export function buildShip(P: ShipPreset, opts?: { boatCount?: number; planking?:
   const { mesh: flag, mat: flagMat } = flagMesh(P.flagKind);
   flag.position.set(0.05, mainMast.h - P.draft * 0.3 - 0.4, 0);
   attachRig(mainMastIdx, flag, mainMast.h - P.draft * 0.3 - 0.4);
+
+  // Task 94: ВЫМПЕЛ на топе фок-мачты — длинная лента по ветру
+  // (анимация в Ship.updateVisual); потомок сегмента — падает с ним
+  const { mesh: pennant, mat: pennantMat } = pennantMesh(P.flagKind);
+  pennant.position.set(0.04, mastDefs[0].h - P.draft * 0.3 - 0.12, 0);
+  attachRig(0, pennant, mastDefs[0].h - P.draft * 0.3 - 0.12);
 
   // пушки по бортам — по раскладке gunLayout: ИТОГО ровно gunsPerSide
   // на борт. Верхняя палуба — полные лафеты, закрытые деки — стволы
@@ -3416,6 +3536,51 @@ export function buildShip(P: ShipPreset, opts?: { boatCount?: number; planking?:
   // такелаж (+ концы с нагельных планок квартердека — к своей мачте)
   const rigging = buildRigging(P, mastDefs, bowspritTip, pinRopes);
   group.add(rigging.lines);
+  // Task 96: КОРМОВАЯ ГАЛЕРЕЯ — ряд окон транца в рамах + квартирные
+  // бляхи по углам кормы (у судов с gallery); один меш vertex colors
+  if (P.gallery) {
+    const gal: BakedTarget = { pos: [], col: [], uv: [] };
+    const profS = hullProfile(0.03, P);
+    const gz = -L / 2 - L * 0.012 - 0.10;
+    const gy = profS.bulwark - 1.55;
+    const cFrame = new THREE.Color(P.colors.trim);
+    const cGlass = new THREE.Color(0xd8b06a);
+    const cBadge = new THREE.Color(P.colors.trim).multiplyScalar(1.25);
+    const idE = new THREE.Euler();
+    for (let i = -2; i <= 2; i++) {
+      const wx = i * profS.w * 0.26;
+      bakeInto(gal, new THREE.BoxGeometry(0.95, 1.25, 0.14), cFrame, wx, gy, gz, idE);
+      bakeInto(gal, new THREE.BoxGeometry(0.7, 1.0, 0.18), cGlass, wx, gy, gz - 0.02, idE);
+    }
+    for (const s of [-1, 1]) {
+      bakeInto(gal, new THREE.BoxGeometry(1.0, 1.4, 0.5), cBadge, s * profS.w * 0.82, gy + 0.5, gz + 0.25, idE);
+      bakeInto(gal, new THREE.SphereGeometry(0.22, 8, 6), cGlass, s * profS.w * 0.82, gy + 1.35, gz + 0.25, idE);
+    }
+    const galMesh = new THREE.Mesh(bakedGeo(gal),
+      new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6 }));
+    galMesh.name = 'Stern_Gallery';
+    galMesh.castShadow = true;
+    group.add(galMesh);
+  }
+  // Task 96: БУХТЫ КАНАТА на палубе — три стопки у мачт и носа
+  {
+    const coils: BakedTarget = { pos: [], col: [], uv: [] };
+    const cRopeD = new THREE.Color(0x6a5638);
+    const flat = new THREE.Euler(Math.PI / 2, 0, 0);
+    const spots: [number, number][] = [[1.7, L * 0.10], [-1.8, -L * 0.18], [1.0, L * 0.30]];
+    for (const [cx, cz] of spots) {
+      const dy = hullProfile(clamp2((cz + L / 2) / L, 0, 1), P).bulwark - 1.0;
+      for (let k = 0; k < 3; k++) {
+        bakeInto(coils, new THREE.TorusGeometry(0.34 - k * 0.05, 0.085, 6, 12),
+          cRopeD, cx, dy + 0.09 + k * 0.14, cz, flat);
+      }
+    }
+    const coilMesh = new THREE.Mesh(bakedGeo(coils),
+      new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8 }));
+    coilMesh.name = 'Deck_Rope_Coils';
+    coilMesh.castShadow = true;
+    group.add(coilMesh);
+  }
 
   // надстройки-«замки» (когг) — силуэт виден издалека
   if (P.castleH) {
@@ -3530,7 +3695,7 @@ export function buildShip(P: ShipPreset, opts?: { boatCount?: number; planking?:
   });
 
   return {
-    group, sails: rig, gunsPort, gunsStarboard, flag, flagMat,
+    group, sails: rig, gunsPort, gunsStarboard, flag, flagMat, pennant, pennantMat,
     dims: { length: L, beam: P.beam, draft: P.draft }, outline,
     masts, planks: visualPlanks, lantern, wheel, detail, breakables, rigging, tintMats: [...tintSet],
     oars: oarsVis, rudderMesh,

@@ -279,7 +279,9 @@ function heightAtImpl(x: number, z: number, useFlatten: boolean): number {
     // радиус берега в ЭТОМ направлении: форма × рваный шум кромки
     const shape = coastShape(i, th);
     const coastNoise = fbm2(x * 0.0016, z * 0.0016, 3, WORLD_SEED + isl.r);
-    const rEff = isl.r * shape * (0.80 + 0.42 * coastNoise);
+    // Task 95: кромка СПОКОЙНЕЕ (0.80+0.42 → 0.86+0.28): рваный шум
+    // давал зубчатый берег и «рваные» бока острова на дальних тайлах
+    const rEff = isl.r * shape * (0.86 + 0.28 * coastNoise);
     if (d > rEff * 1.35) continue;
     const q = d / rEff;
     // профиль подъёма суши — по ТИПУ берега (смешивание весов).
@@ -287,18 +289,23 @@ function heightAtImpl(x: number, z: number, useFlatten: boolean): number {
     const cb = coastBlend(i, th);
     const fB = smoothstep(1.18, 0.60, q);   // пляж: полого, широко
     const fR = smoothstep(1.03, 0.55, q);   // камень: круто
-    const fC = smoothstep(0.985, 0.955, q); // обрыв: отвесная стена
+    // Task 95: обрыв — КРУТОЙ СКЛОН, не отвесная стена (шире полоса
+    // перехода): бока острова читаются гладкими, без зубцов-стен
+    const fC = smoothstep(1.005, 0.93, q);
     const fall = cb.beach * fB + cb.rock * fR + cb.cliff * fC;
     // рельеф: детали + ГОРНЫЕ ХРЕБТЫ (острые гребни ridged-шума)
-    const detail = 0.55 + 0.45 * fbm2(x * 0.004, z * 0.004, 4, WORLD_SEED + isl.cx);
+    // Task 95: меньше высокооктавной крошки (4→3 октавы, амплитуда
+    // 0.45→0.38) и мягче гребни (pow 2.0→1.5): склоны глаже, силуэт
+    // без jagged-зубцов; хребты остаются читаемыми
+    const detail = 0.62 + 0.38 * fbm2(x * 0.004, z * 0.004, 3, WORLD_SEED + isl.cx);
     const crest = 1 - Math.abs(2 * fbm2(x * 0.0011, z * 0.0011, 3, WORLD_SEED + isl.cz) - 1);
-    const relief = 0.55 * detail + 0.45 * Math.pow(crest, isl.maxH > 150 ? 2.0 : 1.0);
+    const relief = 0.62 * detail + 0.38 * Math.pow(crest, isl.maxH > 150 ? 1.5 : 1.0);
     let hi = isl.maxH * fall * (0.38 + 0.72 * relief) - 3.0;
     // мелководье → дно: пляж плавно (широкая полоса посадки),
     // камень быстро, обрыв — сразу
     const sB = smoothstep(1.05, 1.32, q);
     const sR = smoothstep(1.01, 1.10, q);
-    const sC = smoothstep(1.006, 1.045, q);
+    const sC = smoothstep(1.01, 1.07, q);
     const shelf = cb.beach * sB + cb.rock * sR + cb.cliff * sC;
     hi = THREE.MathUtils.lerp(hi, SEA_FLOOR, shelf);
     if (hi > h) h = hi;
@@ -459,14 +466,17 @@ export function jungleMaskAt(islandIdx: number, x: number, z: number): number {
 }
 
 // ---------- ЦВЕТ РЕЛЬЕФА (общий для тайлов terrain.ts) ----------
-const C_UNDER = new THREE.Color(0x9a8a66);
-const C_SAND = new THREE.Color(0xd9c28f);
-const C_WET_SAND = new THREE.Color(0xb59f72);
-const C_GRASS = new THREE.Color(0x5f863d);
-const C_JUNGLE = new THREE.Color(0x2c5a28);
-const C_ROCK = new THREE.Color(0x8a8378);
-const C_ROCK_DARK = new THREE.Color(0x6e675c);
-const C_DIRT = new THREE.Color(0x9c7f52);
+// Task 95: палитра биома ПОД ГОРЯЧЕЕ солнце сцены (2.6 + hemi 0.9):
+// прежние светлые альбедо клиппились в пастель (мятная трава, белый
+// песок). Новые ~×0.72 sRGB дают насыщенные, но естественные тона
+const C_UNDER = new THREE.Color(0x786a4e);
+const C_SAND = new THREE.Color(0x9c8760);
+const C_WET_SAND = new THREE.Color(0x7c6a4a);
+const C_GRASS = new THREE.Color(0x47652c);
+const C_JUNGLE = new THREE.Color(0x21451e);
+const C_ROCK = new THREE.Color(0x6b655c);
+const C_ROCK_DARK = new THREE.Color(0x554f46);
+const C_DIRT = new THREE.Color(0x7a623e);
 const _tc = new THREE.Color();
 
 /** Расстояние до ближайшей тропы/деревни острова
@@ -829,12 +839,28 @@ export class World {
     midGeo: THREE.BufferGeometry; // Task 50: СРЕДНИЙ уровень (low-poly 3D)
     lodGeo: THREE.BufferGeometry; // ДАЛЬНИЙ уровень (плоский силуэт, Task 45)
     glbGeo: THREE.BufferGeometry | null; // GLB-замена (если включена)
-    tier: number;                 // текущий LOD-уровень: 0 полная / 1 mid / 2 flat / 3 скрыто
-    /** Task 90: СПРАЙТ-ИМОСТЕР вида (общий instanceMatrix с inst —
-     *  сломанные деревья исчезают и со спрайта); ДАЛЬНИЙ уровень
-     *  (tier 2): билборд-«фотография» 3D-модели вместо силуэта */
+    tier: number;                 // уровень острова для телеметрии (0..3)
+    /** Task 90: СПРАЙТ-ИМОСТЕР вида (общий instanceMatrix с farInst —
+     *  сломанные деревья исчезают и со спрайта); ДАЛЬНЯЯ полоса:
+     *  билборд-«фотография» 3D-модели вместо силуэта */
     sprite?: THREE.InstancedMesh | null;
+    /** Task 95: ПОЛОСЫ LOD ПО ДЕРЕВЬЯМ (не по острову): 0 — полная
+     *  модель (inst), 1 — low-poly (midInst), 2 — спрайт/силуэт
+     *  (farInst). Прежде уровень был ОСТРОВНОЙ от берега: на своём
+     *  острове (off ≤ 0) ВСЕ деревья оставались полными и в 3 км.
+     *  master — эталонные матрицы (порядок слота), assign/ridx —
+     *  полоса и позиция дерева в буфере полосы (ломка без поиска) */
+    master: Float32Array;
+    midInst: THREE.InstancedMesh;
+    farInst: THREE.InstancedMesh;
+    assign: Uint8Array;
+    ridx: Int32Array;
+    cnt: [number, number, number];
   }[] = [];
+  /** Task 95: троттлинг пересчёта полос (с) и позиция последнего пересчёта */
+  private treeLodT = 0;
+  private lastLodX = 1e9;
+  private lastLodZ = 1e9;
   /** Task 90: спрайты-имостеры включены (настройка графики) */
   treeSprites = true;
   /** Task 90: кэши текстур/материалов спрайтов — по ВИДУ дерева */
@@ -860,11 +886,15 @@ export class World {
       const isl = this.islands[i];
       // дистанция от ИГРОКА до БЕРЕГА (как в update)
       const off = Math.max(0, Math.hypot(playerX - isl.cx, playerZ - isl.cz) - isl.r);
-      const t1 = v * 0.30, t2 = v * 0.65;
+      const t1 = v * 0.30;
+      // Task 93: порог спрайтов по ДАЛЬНЕЙ кромке леса — как в update
+      // (лес до r·1.2; свой остров ближе 0.30·v остаётся детальным)
+      const t2 = Math.max(t1, Math.min(v * 0.65, v * 1.15 - isl.r * 1.2));
       const tier = off > v ? 3 : off > t2 ? 2 : off > t1 ? 1 : 0;
       this.islLod[i] = tier;
-      this.applyIslandLod(i, tier);
     }
+    // Task 95: полосы по деревьям пересчитать сразу (слайдер отвечает)
+    this.refreshTreeLod(playerX, playerZ, true);
   }
   /** счётчик поваленных деревьев (телеметрия) */
   treesBroken = 0;
@@ -1071,6 +1101,24 @@ export class World {
         vegGroup.add(inst);
         // Task 42: LOD-геометрия вида (null → камни: полная дешёвая);
         // кэш один на вид — считается при первом создании
+        const midGeo = VEG_MID_CACHE[kind] ??= VEG_MID[kind]?.() ?? geo;
+        const lodGeo = VEG_LOD_CACHE[kind] ??= VEG_LOD[kind]?.() ?? geo;
+        // Task 95: меши средней и дальней полос — тот же материал
+        // (ветровая качка общая), инстансы заполняет refreshSlot
+        const midInst = new THREE.InstancedMesh(midGeo, mat, c);
+        midInst.userData.wire = 'veg';
+        midInst.castShadow = false;
+        midInst.frustumCulled = true;
+        midInst.visible = false;
+        vegGroup.add(midInst);
+        const farInst = new THREE.InstancedMesh(lodGeo, mat, c);
+        farInst.userData.wire = 'veg';
+        farInst.castShadow = false;
+        farInst.frustumCulled = true;
+        farInst.visible = false;
+        vegGroup.add(farInst);
+        const master = new Float32Array(c * 16);
+        master.set(dst);
         this.vegSlots.push({
           inst,
           broken: new Array(c).fill(false),
@@ -1078,10 +1126,16 @@ export class World {
           kind,
           procGeo: geo,
           islIdx,
-          midGeo: VEG_MID_CACHE[kind] ??= VEG_MID[kind]?.() ?? geo,
-          lodGeo: VEG_LOD_CACHE[kind] ??= VEG_LOD[kind]?.() ?? geo,
+          midGeo,
+          lodGeo,
           glbGeo: null,
           tier: 0,
+          master,
+          midInst,
+          farInst,
+          assign: new Uint8Array(c),
+          ridx: new Int32Array(c),
+          cnt: [c, 0, 0],
         });
       }
     }
@@ -1104,10 +1158,13 @@ export class World {
     for (const g of this.vegGroups) {
       for (const child of [...g.children]) {
         const inst = child as THREE.InstancedMesh;
-        if (inst.isInstancedMesh) {
-          const slot = this.vegSlots.find(s => s.inst === inst);
-          if (slot && slot.inst.geometry !== slot.procGeo) slot.procGeo.dispose();
-          else inst.geometry.dispose();
+        if (!inst.isInstancedMesh) continue;
+        const slot = this.vegSlots.find(s => s.inst === inst);
+        if (slot) {
+          // Task 95: своя геометрия только у procGeo (midGeo/lodGeo/
+          // SPRITE_QUAD — общие кэши, не гасить); материал общий на
+          // три полосы — гасим один раз (с меша полосы 0)
+          if (inst.geometry === slot.procGeo) slot.procGeo.dispose();
           (inst.material as THREE.Material).dispose();
         }
       }
@@ -1200,7 +1257,7 @@ export class World {
   /** Task 41: сводка мира по настройкам островов (телеметрия/E2E) */
   islandsInfo() {
     let instances = 0;
-    for (const s of this.vegSlots) instances += s.inst.count;
+    for (const s of this.vegSlots) instances += s.master.length / 16;
     let villagesActive = 0;
     const villagesByIsland: Record<string, number> = {};
     for (const v of VILLAGES) {
@@ -1273,8 +1330,8 @@ export class World {
     for (const slot of this.vegSlots) {
       if (!slot.breakable) continue;
       if (withCollider && !solidKinds.has(slot.kind)) continue;
-      const arr = slot.inst.instanceMatrix.array as Float32Array;
-      const n = slot.inst.count;
+      const arr = slot.master;
+      const n = arr.length / 16;
       for (let i = 0; i < n; i++) {
         if (slot.broken[i]) continue;
         const o = i * 16;
@@ -1300,15 +1357,14 @@ export class World {
     for (const slot of this.vegSlots) {
       if (slot.kind !== kind) continue;
       slot.glbGeo = geo;
-      // Task 50: текущий LOD-уровень слота решает, что рисовать
-      const next = slot.tier === 2 ? slot.lodGeo
-        : slot.tier === 1 ? (geo ?? slot.midGeo)
-        : (geo ?? slot.procGeo);
-      if (!next || next === slot.inst.geometry) continue;
+      // Task 95: GLB — только БЛИЖНЯЯ полоса (inst); средняя и дальняя
+      // остаются упрощёнными («чем дальше, тем проще» работает и с GLB)
+      const next = geo ?? slot.procGeo;
+      if (next === slot.inst.geometry) continue;
       slot.inst.geometry = next;
       slot.inst.geometry.computeBoundingSphere();
       slot.inst.computeBoundingSphere();
-      n += slot.inst.count;
+      n += slot.master.length / 16;
     }
     return n;
   }
@@ -1319,33 +1375,66 @@ export class World {
   /** Task 50: применить LOD-уровень (0..3) к растительности острова:
    *  0 — полная модель (или GLB), 1 — low-poly 3D, 2 — плоский
    *  силуэт, 3 — скрыто (за пределами дальности видимости деревьев) */
-  private applyIslandLod(islIdx: number, tier: number) {
+  /** Task 95: полосы LOD ПО ДЕРЕВЬЯМ — дистанция от ИГРОКА до дерева
+   *  (не до берега острова): < 0.30·treeVis — полная модель (или GLB),
+   *  < 0.65·treeVis — low-poly 3D, дальше — спрайт-имостер (плоский
+   *  силуэт при выключенных спрайтах). Прежде уровень был ОСТРОВНОЙ:
+   *  на своём острове (off ≤ 0) все деревья оставались полными и в
+   *  3 км от игрока. Гистерезис ±6% против дёрганья на границах.
+   *  Компактовка: матрицы каждой полосы пишутся подряд в свой буфер,
+   *  ridx помнит позицию дерева в буфере полосы (ломка без поиска) */
+  private refreshSlot(slot: World['vegSlots'][number], px: number, pz: number) {
+    const n = slot.master.length / 16;
+    const B1 = this.treeVis * 0.30;
+    const B2 = this.treeVis * 0.65;
+    const noMid = slot.midGeo === slot.procGeo;   // камни: середина не нужна
+    const meshes = [slot.inst, slot.midInst, slot.farInst];
+    const bufs = meshes.map(m => m.instanceMatrix.array as Float32Array);
+    const cnt: [number, number, number] = [0, 0, 0];
+    for (let i = 0; i < n; i++) {
+      const o = i * 16;
+      const d = Math.hypot(slot.master[o + 12] - px, slot.master[o + 14] - pz);
+      let band = d < B1 ? 0 : d < B2 ? 1 : 2;
+      if (noMid && band === 1) band = 0;
+      const cur = slot.assign[i];
+      if (band !== cur) {
+        const lim = band > cur ? (cur === 0 ? B1 : B2) : (cur === 1 ? B1 : B2);
+        if (band > cur ? d < lim * 1.06 : d > lim * 0.94) band = cur;
+      }
+      slot.assign[i] = band;
+      const k = cnt[band]++;
+      slot.ridx[i] = k;
+      bufs[band].set(slot.master.subarray(o, o + 16), k * 16);
+    }
+    slot.cnt = cnt;
+    for (let b = 0; b < 3; b++) {
+      const m = meshes[b];
+      m.count = cnt[b];
+      m.instanceMatrix.needsUpdate = true;
+      m.computeBoundingSphere();
+    }
+    slot.inst.visible = cnt[0] > 0;
+    slot.midInst.visible = cnt[1] > 0;
+    slot.farInst.visible = (!this.treeSprites || !slot.sprite) && cnt[2] > 0;
+    if (slot.sprite) {
+      // спрайт делит буфер с farInst: ломка синхронна без копий
+      slot.sprite.count = cnt[2];
+      slot.sprite.visible = this.treeSprites && cnt[2] > 0;
+      slot.sprite.computeBoundingSphere();
+    }
+  }
+
+  /** Task 95: пересчёт полос видимых островов. Троттлинг 0.4 с в
+   *  update; стоя на месте (< 25 м от прошлого пересчёта) полосы не
+   *  меняются — пересчёт не нужен. force — смена настроек */
+  refreshTreeLod(px: number, pz: number, force = false) {
+    if (!force && Math.hypot(px - this.lastLodX, pz - this.lastLodZ) < 25) return;
+    this.lastLodX = px;
+    this.lastLodZ = pz;
     for (const slot of this.vegSlots) {
-      if (slot.islIdx !== islIdx) continue;
-      slot.tier = tier;
-      // Task 90: СПРАЙТ-ИМОСТЕР на ДАЛЬНЕМ уровне — причём и ЗА
-      // treeVis (tier 3): пока ОСТРОВ виден своей группой (порог
-      // видимости мира), деревья не исчезают, а дешёвые спрайты
-      // держат растительность на любом удалении; выкл — скрыто
-      // как раньше. Замена на 3D — при приближении (tier 0/1)
-      const useSprite = this.treeSprites && !!slot.sprite && tier >= 2;
-      if (slot.sprite) slot.sprite.visible = useSprite;
-      if (tier >= 3) {
-        slot.inst.visible = false;
-        continue;
-      }
-      slot.inst.visible = !useSprite;
-      if (useSprite) continue;
-      // Task 52 ФИКС «не работает упрощение»: на среднем уровне при
-      // включённых GLB бралась ПОЛНАЯ glb-модель — «чем дальше, тем
-      // проще» не работало (0-й и 1-й уровни были одинаковыми).
-      // Теперь: 0 = GLB/полная, 1 = low-poly 3D (midGeo), 2 = спрайт/сильуэт
-      const next = tier === 2 ? slot.lodGeo
-        : tier === 1 ? slot.midGeo
-        : (slot.glbGeo ?? slot.procGeo);
-      if (next && next !== slot.inst.geometry) {
-        slot.inst.geometry = next;
-      }
+      const g = this.islGroups[slot.islIdx];
+      if (g && !g.visible) continue;
+      this.refreshSlot(slot, px, pz);
     }
   }
 
@@ -1364,15 +1453,15 @@ export class World {
       const shot = this.spriteTexCache[slot.kind] ??= impostor(slot.kind, slot.procGeo);
       if (!shot) { slot.sprite = null; continue; }
       const mat = this.spriteMatCache[slot.kind] ??= makeTreeSpriteMaterial(shot);
-      const mesh = new THREE.InstancedMesh(SPRITE_QUAD, mat, slot.inst.count);
-      // ОБЩИЙ буфер инстансов: breakTrees прячет дерево — пропадает
+      const mesh = new THREE.InstancedMesh(SPRITE_QUAD, mat, slot.master.length / 16);
+      // ОБЩИЙ буфер с farInst: breakTrees прячет дерево — пропадает
       // и со спрайта (нужды в синхронизации нет вообще)
-      mesh.instanceMatrix = slot.inst.instanceMatrix;
+      mesh.instanceMatrix = slot.farInst.instanceMatrix;
       mesh.frustumCulled = true;
       mesh.computeBoundingSphere();
       mesh.castShadow = false;
       mesh.receiveShadow = false;
-      mesh.visible = this.treeSprites && slot.tier === 2;
+      mesh.visible = false;   // видимость решает refreshSlot (полоса 2)
       mesh.userData.wire = 'veg';
       slot.inst.parent?.add(mesh);
       slot.sprite = mesh;
@@ -1385,7 +1474,7 @@ export class World {
    *  немедленно перезаприменить текущие уровни LOD всех островов */
   setTreeSprites(on: boolean) {
     this.treeSprites = on;
-    for (let i = 0; i < this.islLod.length; i++) this.applyIslandLod(i, this.islLod[i]);
+    this.refreshTreeLod(this.lastLodX, this.lastLodZ, true);
   }
 
   /** Телеметрия LOD растительности (E2E): сколько островов на
@@ -1409,13 +1498,14 @@ export class World {
     let lodSlots = 0, fullSlots = 0, trisFull = 0, trisLod = 0, hiddenSlots = 0, midSlots = 0;
     const tiers: Record<string, number> = {};
     for (const slot of this.vegSlots) {
-      if (slot.tier === 3) hiddenSlots++;
-      else if (slot.tier > 0) {
-        lodSlots++;
-        if (slot.tier === 1) midSlots++;
-        trisLod += tris(slot.inst.geometry) * slot.inst.count;
-        trisFull += tris(slot.procGeo) * slot.inst.count;
-      } else fullSlots++;
+      // Task 95: счётчики ПО ПОЛОСАМ (полоса 0/1/2 внутри одного острова)
+      const [c0, c1, c2] = slot.cnt;
+      if (c0 + c1 === 0) hiddenSlots++;
+      if (c1 > 0 || c2 > 0) lodSlots++;
+      if (c1 > 0) midSlots++;
+      if (c0 > 0) fullSlots++;
+      trisLod += tris(slot.midGeo) * c1 + tris(slot.lodGeo) * c2;
+      trisFull += tris(slot.procGeo) * c0;
     }
     return {
       farIslands: this.islLod.filter(t => t > 0).length,
@@ -1436,12 +1526,11 @@ export class World {
     const out: Record<string, { n: number; verts: number; src: 'proc' | 'glb' | 'lod' }> = {};
     for (const slot of this.vegSlots) {
       const v = slot.inst.geometry.getAttribute('position')?.count ?? 0;
-      const src = slot.tier >= 2 ? 'lod'
+      const src = slot.cnt[0] === 0 ? 'lod'
         : slot.inst.geometry === slot.procGeo ? 'proc'
-        : slot.inst.geometry === slot.midGeo ? 'proc'
         : 'glb';
       const e = out[slot.kind] ?? { n: 0, verts: v, src };
-      e.n += slot.inst.count;
+      e.n += slot.master.length / 16;
       e.verts = v;
       e.src = src;
       out[slot.kind] = e;
@@ -1462,11 +1551,11 @@ export class World {
     const r2 = radius * radius;
     for (const slot of this.vegSlots) {
       if (!slot.breakable) continue;
-      const arr = slot.inst.instanceMatrix.array as Float32Array;
-      const n = slot.inst.count;
+      const arr = slot.master;
+      const n = arr.length / 16;
       for (let i = 0; i < n; i++) {
         if (slot.broken[i]) continue;
-        // Task 41: позиция/масштаб — прямо из instanceMatrix
+        // Task 41: позиция/масштаб — прямо из эталонных матриц
         const o = i * 16;
         const px = arr[o + 12], py = arr[o + 13], pz = arr[o + 14];
         const dx = px - x, dz = pz - z, dy = py - y;
@@ -1479,8 +1568,12 @@ export class World {
         this.dummy.quaternion.identity();
         this.dummy.scale.setScalar(0.001);
         this.dummy.updateMatrix();
-        slot.inst.setMatrixAt(i, this.dummy.matrix);
-        slot.inst.instanceMatrix.needsUpdate = true;
+        // Task 95: эталон + буфер ТЕКУЩЕЙ полосы дерева (спрайт делит
+        // буфер с farInst — ломка синхронна на всех уровнях сразу)
+        this.dummy.matrix.toArray(arr, o);
+        const m = [slot.inst, slot.midInst, slot.farInst][slot.assign[i]];
+        m.setMatrixAt(slot.ridx[i], this.dummy.matrix);
+        m.instanceMatrix.needsUpdate = true;
         // щепа и листва из точки удара
         fx?.debris(px, py + 1.6, pz, 12, 1.2);
         // разлом на ТРИ части — куски летят от точки попадания
@@ -1666,6 +1759,33 @@ export class World {
         new THREE.MeshStandardMaterial({ color: 0x8a8078, roughness: 0.95 }));
       pipe.position.set(w * 0.22, 5.6, -dpt * 0.16);
       hut.add(pipe);
+      // Task 96: фахверк (угловые стойки), обрамление двери со ступенью,
+      // ставни, навес крыльца, ограда двора и бочка/ящик — ОДИН меш
+      const trim: THREE.BufferGeometry[] = [];
+      const box = (bw: number, bh: number, bd: number, x: number, y: number, z: number, hex: number, ry = 0) =>
+        trim.push(paint(tf(new THREE.BoxGeometry(bw, bh, bd), x, y, z, 0, ry, 0), hex, 0.05));
+      for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+        box(0.24, 4.2, 0.24, sx * (w / 2 - 0.1), 2.1, sz * (dpt / 2 - 0.1), 0x4a3626);
+      }
+      box(0.18, 2.8, 0.24, -0.85, 1.4, dpt / 2 + 0.05, 0x4a3626);
+      box(0.18, 2.8, 0.24, 0.85, 1.4, dpt / 2 + 0.05, 0x4a3626);
+      box(2.0, 0.22, 0.26, 0, 2.85, dpt / 2 + 0.05, 0x4a3626);
+      box(1.9, 0.18, 0.9, 0, 0.09, dpt / 2 + 0.5, 0x8a8078);
+      for (const wx of [w * 0.27, -w * 0.27]) for (const s of [-1, 1]) {
+        box(0.3, 0.9, 0.07, wx + s * 0.62, 2.4, dpt / 2 + 0.1, 0x5c4128, s * 0.5);
+      }
+      box(2.4, 0.12, 1.3, 0, 3.15, dpt / 2 + 0.6, roofC);
+      for (const px of [-1.05, 1.05]) box(0.12, 3.1, 0.12, px, 1.55, dpt / 2 + 1.1, 0x4a3626);
+      const fz = dpt / 2 + 2.6;
+      for (let fx = -w / 2 - 1; fx <= w / 2 + 1; fx += 1.4) box(0.12, 1.15, 0.12, fx, 0.57, fz, 0x5c4128);
+      box(w + 2.2, 0.09, 0.07, 0, 0.95, fz, 0x5c4128);
+      box(w + 2.2, 0.09, 0.07, 0, 0.55, fz, 0x5c4128);
+      trim.push(paint(tf(new THREE.CylinderGeometry(0.42, 0.42, 0.95, 10), w / 2 + 0.7, 0.48, dpt * 0.2), 0x6a4e2f, 0.06));
+      trim.push(paint(tf(new THREE.BoxGeometry(0.85, 0.85, 0.85), w / 2 + 0.75, 0.43, -dpt * 0.25, 0, 0.4, 0), 0x8a6a42, 0.06));
+      const trimMesh = new THREE.Mesh(mergeGeometries(trim)!,
+        new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92 }));
+      trimMesh.castShadow = true;
+      hut.add(trimMesh);
       const baseR = Math.max(w, dpt) * 0.72;
       const hy = flattenUnder(hp.x, hp.z, baseR, 14);
       hut.position.set(hp.x, hy, hp.z);
@@ -1792,6 +1912,35 @@ export class World {
             hd.add(win);
           }
         }
+        // Task 96: рамы окон, ставни 2-го этажа, угловые квадры,
+        // труба с колпаком, люкарна и балкон (двухэтажные) — один меш
+        const trim: THREE.BufferGeometry[] = [];
+        const box = (bw: number, bh: number, bd: number, x: number, y: number, z: number, hex: number) =>
+          trim.push(paint(tf(new THREE.BoxGeometry(bw, bh, bd), x, y, z), hex, 0.05));
+        for (let fi = 0; fi < floors.length; fi++) {
+          for (const wx of [-w * 0.28, w * 0.28]) {
+            box(1.3, 1.25, 0.1, wx, floors[fi], dpt / 2 + 0.06, 0x4a3626);
+            if (fi === 1) for (const s of [-1, 1]) {
+              box(0.3, 1.05, 0.07, wx + s * 0.72, floors[fi], dpt / 2 + 0.1, 0x5c4128);
+            }
+          }
+        }
+        for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+          box(0.3, hgt, 0.3, sx * (w / 2 - 0.12), hgt / 2, sz * (dpt / 2 - 0.12), 0x8a8078);
+        }
+        box(0.7, 2.2, 0.7, w * 0.25, hgt + dpt * 0.3, -dpt * 0.15, 0x8a8078);
+        box(0.9, 0.25, 0.9, w * 0.25, hgt + dpt * 0.3 + 1.15, -dpt * 0.15, 0x6e675c);
+        box(1.2, 1.0, 1.0, -w * 0.2, hgt + dpt * 0.18, dpt * 0.28, wallC);
+        trim.push(paint(tf(new THREE.ConeGeometry(0.85, 0.7, 4), -w * 0.2, hgt + dpt * 0.18 + 0.8, dpt * 0.28, 0, Math.PI / 4, 0), 0x8a5c38, 0.05));
+        if (twoFloors) {
+          box(3.4, 0.15, 1.2, 0, 4.9, dpt / 2 + 0.6, 0x5c4128);
+          for (let px = -1.6; px <= 1.6; px += 0.4) box(0.08, 0.8, 0.08, px, 5.3, dpt / 2 + 1.1, 0x4a3626);
+          box(3.4, 0.08, 0.08, 0, 5.7, dpt / 2 + 1.1, 0x4a3626);
+        }
+        const trimMesh = new THREE.Mesh(mergeGeometries(trim)!,
+          new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92 }));
+        trimMesh.castShadow = true;
+        hd.add(trimMesh);
         const hy = heightAt(hp.x, hp.z);
         hd.name = 'townhouse';
         hd.position.set(hp.x, hy, hp.z);
@@ -2057,6 +2206,97 @@ export class World {
           tw.position.set(tx + ox * 0.985, wallH + 3.4, tz + oz * 0.985);
           fort.add(tw);
         }
+      }
+      // Task 96: машикули (корбельный венец под шапкой башни) + финиалы,
+      // бартизаны у ворот, поднятая решётка-герса, поясок и боевой ход
+      for (const [tx, tz] of [[S, S], [S, -S], [-S, S], [-S, -S]] as [number, number][]) {
+        for (let a = 0; a < 8; a++) {
+          const ang = (a / 8) * Math.PI * 2;
+          const corbel = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.9, 0.7), stoneDark);
+          corbel.position.set(tx + Math.cos(ang) * 5.5, wallH + 6.1, tz + Math.sin(ang) * 5.5);
+          fort.add(corbel);
+        }
+        const finial = new THREE.Mesh(new THREE.SphereGeometry(0.4, 8, 6), iron);
+        finial.position.set(tx, wallH + 6.5 + 4.5, tz);
+        fort.add(finial);
+      }
+      for (const bx of [-(7.4 / 2 + 2.4), 7.4 / 2 + 2.4]) {
+        const bart = new THREE.Mesh(new THREE.CylinderGeometry(1.15, 1.35, 3.4, 8), stone);
+        bart.position.set(bx, 6.2 + 1.7, S);
+        fort.add(bart);
+        const bcap = new THREE.Mesh(new THREE.ConeGeometry(1.4, 1.6, 8), stoneDark);
+        bcap.position.set(bx, 6.2 + 3.4 + 0.8, S);
+        fort.add(bcap);
+      }
+      {
+        for (let i = -2; i <= 2; i++) {
+          const bar = new THREE.Mesh(new THREE.BoxGeometry(0.12, 3.2, 0.12), iron);
+          bar.position.set(i * 1.5, 5.0, S + wallT / 2 + 0.12);
+          fort.add(bar);
+        }
+        for (const by of [3.6, 4.8, 6.0]) {
+          const rail = new THREE.Mesh(new THREE.BoxGeometry(6.6, 0.12, 0.12), iron);
+          rail.position.set(0, by, S + wallT / 2 + 0.12);
+          fort.add(rail);
+        }
+      }
+      for (const [wx, wz, ww, wd] of wallsSpec) {
+        const course = new THREE.Mesh(new THREE.BoxGeometry(ww + 0.25, 0.5, wd + 0.25), stoneDark);
+        course.position.set(wx, wallH * 0.45, wz);
+        fort.add(course);
+        const walk = new THREE.Mesh(new THREE.BoxGeometry(
+          ww > wallT ? ww : wallT + 1.6, 0.35, wd > wallT ? wallT + 1.6 : wd), stone);
+        walk.position.set(wx - (ww > wallT ? 0 : Math.sign(wx) * 0.8), wallH - 2.4,
+          wz - (wd > wallT ? 0 : Math.sign(wz) * 0.8));
+        fort.add(walk);
+      }
+      // Task 96: ДВОР форта — казарма, пороховой погреб, бочки, пирамида
+      // ядер и лестница на боевой ход (двор прежде был пуст)
+      {
+        const barr = new THREE.Mesh(new THREE.BoxGeometry(11, 4.2, 6.5), stone);
+        barr.position.set(-S + 9, 2.1, -S + 8);
+        barr.castShadow = true;
+        fort.add(barr);
+        const barrRoof = new THREE.Mesh(new THREE.CylinderGeometry(4.4, 4.4, 11.6, 3, 1),
+          new THREE.MeshStandardMaterial({ color: 0x5c4128, roughness: 0.95 }));
+        barrRoof.rotation.z = Math.PI / 2;
+        barrRoof.scale.set(1, 1, 0.5);
+        barrRoof.position.set(-S + 9, 5.2, -S + 8);
+        fort.add(barrRoof);
+        const mag = new THREE.Mesh(new THREE.BoxGeometry(5, 3.4, 5), stoneDark);
+        mag.position.set(S - 8, 1.7, -S + 8);
+        fort.add(mag);
+        const magRoof = new THREE.Mesh(new THREE.ConeGeometry(4.2, 2.6, 4), stoneDark);
+        magRoof.rotation.y = Math.PI / 4;
+        magRoof.position.set(S - 8, 4.6, -S + 8);
+        fort.add(magRoof);
+        for (let i = 0; i < 4; i++) {
+          const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.5, 1.1, 10),
+            new THREE.MeshStandardMaterial({ color: 0x6a4e2f, roughness: 0.9 }));
+          barrel.position.set(S - 5 + (i % 2) * 1.2, 0.55, -S + 13 + Math.floor(i / 2) * 1.2);
+          fort.add(barrel);
+        }
+        for (let row = 0; row < 3; row++) {
+          for (let i = 0; i < 3 - row; i++) {
+            const ball = new THREE.Mesh(new THREE.SphereGeometry(0.17, 8, 6), iron);
+            ball.position.set(-4 + i * 0.36 + row * 0.18, 0.17 + row * 0.3, 6);
+            fort.add(ball);
+          }
+        }
+        const lad = new THREE.Group();
+        for (const lx of [-0.35, 0.35]) {
+          const rail = new THREE.Mesh(new THREE.BoxGeometry(0.1, 7.5, 0.1), dark);
+          rail.position.set(lx, 3.75, 0);
+          lad.add(rail);
+        }
+        for (let ry = 0.6; ry < 7.2; ry += 0.75) {
+          const rung = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.08, 0.08), dark);
+          rung.position.set(0, ry, 0);
+          lad.add(rung);
+        }
+        lad.position.set(-S + wallT / 2 + 1.5, 0, 4);
+        lad.rotation.z = 0.22;
+        fort.add(lad);
       }
       // Task 51: ФЛАГШТОК на дворе форта — казённый вымпел гарнизона
       {
@@ -2434,7 +2674,16 @@ export class World {
       if (vis && this.islLod.length === this.islands.length) {
         const off = d - isl.r;   // дистанция до БЕРЕГА
         const t1 = this.treeVis * 0.30;   // → low-poly 3D
-        const t2 = this.treeVis * 0.65;   // → плоские силуэты
+        // Task 93: порог спрайтов — от ИГРОКА до ДАЛЬНЕЙ кромки леса
+        // (деревья разбросаны до r·1.2): спрайты включаются, когда
+        // дальние деревья острова ЗА настройкой (min со старым
+        // порогом 0.65·treeVis — что раньше наступит), НО не ближе
+        // 0.30·treeVis к берегу — свой остров остаётся детальным 3D.
+        // Прежде порог считался только от ближнего берега: у больших
+        // островов (r 2-3 км) 3D тянулся до 4+ км от игрока при
+        // настройке 2.2 км — «на расстоянии из настройки не
+        // заменяются на спрайтовые»
+        const t2 = Math.max(t1, Math.min(this.treeVis * 0.65, this.treeVis * 1.15 - isl.r * 1.2));
         let tier = off > this.treeVis ? 3 : off > t2 ? 2 : off > t1 ? 1 : 0;
         const cur = this.islLod[i];
         if (tier > cur) {        // уходим дальше — переключаемся с запасом
@@ -2444,11 +2693,16 @@ export class World {
           const lim = cur === 3 ? this.treeVis : cur === 2 ? t2 : t1;
           if (off > lim * 0.94) tier = cur;
         }
-        if (tier !== cur) {
-          this.islLod[i] = tier;
-          this.applyIslandLod(i, tier);
-        }
+        // Task 95: islLod — только телеметрия; геометрию деревьев
+        // решают ПОЛОСЫ по дистанции до игрока (refreshTreeLod ниже)
+        if (tier !== cur) this.islLod[i] = tier;
       }
+    }
+    // Task 95: полосы LOD по деревьям — троттлинг 0.4 с + порог хода
+    this.treeLodT -= dt;
+    if (this.treeLodT <= 0) {
+      this.treeLodT = 0.4;
+      this.refreshTreeLod(playerPos.x, playerPos.z);
     }
 
     // рыбацкие деревни: лодки качаются на волнах / тонут, поплавки,

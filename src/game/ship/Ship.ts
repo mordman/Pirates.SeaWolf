@@ -515,13 +515,22 @@ export class Ship {
   /** ============================================================
    *  Task 46: ПЕРЕСОБРАТЬ ВИЗУАЛ КОРАБЛЯ на лету (смена модели
    *  корпуса «дощатая ↔ обычная» в настройках). Физика, урон
-   *  (hullHP/вода/отсеки/мачты) и экипаж СОХРАНЯЮТСЯ; внешние
-   *  повреждения (доски/декали/сорванные детали) — с нуля.
-   *  Возвращает новую корневую группу (заменяет старую в сцене).
+   *  (hullHP/вода/отсеки/мачты) и экипаж СОХРАНЯЮТСЯ.
+   *  Task 92: ВИД ПОВРЕЖДЕНИЙ ТОЖЕ ПЕРЕНОСИТСЯ на новый корпус —
+   *  прежде сбитые детали/упавшие мачты/рваные паруса/пробоины
+   *  «воскресали» (HP битый, корпус целый — артефакты, на которые
+   *  жаловался игрок после смены модели). Возвращает новую корневую
+   *  группу (заменяет старую в сцене).
    *  ============================================================ */
   rebuildVisual(planking: boolean): THREE.Group {
     const oldGroup = this.visual.group;
     const parent = oldGroup.parent;
+    // Task 92: снимок ВНЕШНИХ повреждений ДО пересборки
+    const oldPlanks = this.plankHull;
+    const oldBreakVisible = this.visual.breakables.map(o => o.visible);
+    const oldHoles = this.hullHoles.map(h => ({ side: h.side, y: h.y, z: h.z, stage: h.stage }));
+    const oldFall = this.mastFall.slice();
+    const torn = this.sailMax > 0 ? clamp(1 - this.sailHP / this.sailMax, 0, 1) : 0;
     // экипаж живёт своей группой — снять ДО dispose геометрий
     oldGroup.remove(this.crew3d.group);
     oldGroup.traverse(o => {
@@ -537,7 +546,100 @@ export class Ship {
     if (this.isPlayer) enableLantern(this.visual);
     if (parent) parent.add(this.visual.group);
     this.wetMats = null;                  // кэш материалов намокания — новые
+
+    // ===== Task 92: ПЕРЕНОС ВНЕШНИХ ПОВРЕЖДЕНИЙ =====
+    // (1) сорванные детали (damageProp прятал visible): breakables
+    // строятся от одного пресета — скрываем те же позиции
+    const nb = this.visual.breakables;
+    for (let i = 0; i < Math.min(oldBreakVisible.length, nb.length); i++) {
+      if (!oldBreakVisible[i]) nb[i].visible = false;
+    }
+    // (2) упавшие мачты: полный каскад breakMast на НОВОЙ мачте —
+    // порвёт её паруса, отстыкует сегменты, сорвёт обвязку.
+    // HP-урон breakMast (sailHP −30) ОТКАТЫВАЕМ: это уже случилось
+    // при живом попадании, перенос — только ВИД
+    const keepSailHP = this.sailHP;
+    const keepSailTarget = this.sailTarget;
+    for (let i = 0; i < oldFall.length; i++) {
+      if (oldFall[i] >= 0 && i < this.visual.masts.length) {
+        this.mastFall[i] = -1;
+        this.breakMast(i);
+      }
+    }
+    this.sailHP = keepSailHP;
+    this.sailTarget = keepSailTarget;
+    // (3) рваная парусина (прострелы БЕЗ потери мачт): доля дыр
+    // ~ доле урона парусам — sailHP уже понижен, дыры только рисуем
+    if (torn > 0.08 && this.visual.sails.sails.length) {
+      const nHole = Math.max(1, Math.round(torn * this.visual.sails.sails.length * 1.4));
+      const order = this.visual.sails.sails.slice().sort(() => Math.random() - 0.5);
+      for (let k = 0; k < Math.min(nHole, order.length); k++) {
+        const s = order[k];
+        s.mat.uniforms.uDamage.value = Math.min(1, 0.35 + torn * 0.65);
+        sailAddHole(s, 0.2 + Math.random() * 0.5, 0.2 + Math.random() * 0.5, 0.16 + Math.random() * 0.1);
+        sailAddHole(s, 0.15 + Math.random() * 0.6, 0.4 + Math.random() * 0.4, 0.12 + Math.random() * 0.1);
+      }
+    }
+    // (4) ПРОБОИНЫ. ДОЩАТАЯ → ПРОСТАЯ: проломы досок (State_3,
+    // борт) кластеризуем по борту — каждый кластер = декаль
+    // «прежней пробоины» (без урона/течи — физика уже учтена).
+    // ПРОСТАЯ → ДОЩАТАЯ: наоборот, пробитые декали ломают доски
+    if (!this.plankHull && oldPlanks) {
+      const cells = new Map<string, { side: number; y: number; z: number; n: number }>();
+      for (const r of oldPlanks.records) {
+        if (r.state !== 3 || r.cls !== 0) continue;
+        const key = `${r.side}|${Math.round(r.y / 1.4)}|${Math.round(r.z / 1.6)}`;
+        const c = cells.get(key);
+        if (c) { c.y += r.y; c.z += r.z; c.n++; }
+        else cells.set(key, { side: r.side, y: r.y, z: r.z, n: 1 });
+      }
+      for (const c of cells.values()) {
+        this.addCarryHole(c.side, c.y / c.n, c.z / c.n);
+      }
+    } else if (this.plankHull) {
+      for (const h of oldHoles) {
+        // Task 94: «прежняя пробоина» (stage 3) ломает доски в радиусе
+        // декали через carryBreak — БЕЗ урона соседям и двойной физики;
+        // вмятины (stage 1–2) переносятся локальным уроном
+        if (h.stage >= 3) this.plankHull.carryBreak(h.side as 1 | -1, h.y, h.z, 0.62);
+        else if (h.stage >= 1) this.plankHull.damageSide(h.side as 1 | -1, h.y, h.z, 28 * h.stage);
+      }
+    }
     return this.visual.group;
+  }
+
+  /** Task 92: «прежняя пробоина» при переносе на простую модель —
+   *  декаль-дыра (провал + кромка + рваные доски) БЕЗ урона,
+   *  течи и щепы: физика удара уже учтена до смены модели */
+  private addCarryHole(side: number, y: number, z: number) {
+    const w = Math.max(0.3, this.halfWidthAt(z) * 0.985);
+    const hitY = clamp(y, -this.preset.draft * 0.7, this.preset.freeboard * 1.1);
+    const g = new THREE.Group();
+    const R = 0.42 + Math.random() * 0.18;
+    const depth = new THREE.Mesh(
+      new THREE.CircleGeometry(R * 1.25, 10),
+      new THREE.MeshStandardMaterial({ color: 0x0d0906, roughness: 1 }));
+    depth.rotation.y = side * Math.PI / 2;
+    depth.position.x = -side * 0.85;
+    g.add(depth);
+    const rim = new THREE.Mesh(
+      new THREE.RingGeometry(R * 0.72, R * 1.08, 11, 1),
+      new THREE.MeshStandardMaterial({ color: 0x1a120a, roughness: 1, side: THREE.DoubleSide }));
+    rim.rotation.y = side * Math.PI / 2;
+    g.add(rim);
+    for (let i = 0; i < 4; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = R * (0.7 + Math.random() * 0.55);
+      const sp = new THREE.Mesh(
+        new THREE.BoxGeometry(0.05, 0.07, 0.3 + Math.random() * 0.55),
+        new THREE.MeshStandardMaterial({ color: 0x4a3420, roughness: 0.95 }));
+      sp.position.set(side * 0.1, Math.sin(a) * r, Math.cos(a) * r);
+      sp.rotation.set((Math.random() - 0.5) * 0.9, side * Math.PI / 2 + (Math.random() - 0.5) * 0.9, (Math.random() - 0.5) * 0.9);
+      g.add(sp);
+    }
+    g.position.set(side * w, hitY, z);
+    this.visual.group.add(g);
+    this.hullHoles.push({ side, belowWL: hitY < 0, mesh: g as unknown as THREE.Mesh, z, y: hitY, dmg: 45, stage: 3, breached: true });
   }
 
   halfWidthAt(z: number): number {
@@ -1442,7 +1544,7 @@ export class Ship {
     // Task 46: ДОЩАТАЯ модель — урон ДОСКАМ обшивки (4 стадии,
     // несколько попаданий до слома); декалей-«кругов» НЕТ
     if (this.plankHull) {
-      this.hitPlanks(localPos, damage, belowWL, shotDir);
+      this.hitPlanks(localPos, damage);
       return;
     }
     const side = localPos.x >= 0 ? 1 : -1;
@@ -1617,18 +1719,18 @@ export class Ship {
   }
 
   /** ============================================================
-   *  Task 46: урон по ДОСКАМ (дощатая модель обшивки).
-   *  РАЗРУШЕНИЕ ПОСТЕПЕННОЕ — от НЕСКОЛЬКИХ ПОПАДАНИЙ:
-   *  HP доски 100; одно ядро даёт ближайшим доскам зоны 25-40
-   *  (ближняя — полным весом, край — треть):
+   *  Task 46/94: урон по ДОСКАМ (дощатая модель обшивки).
+   *  РАЗРУШЕНИЕ ПОСТЕПЕННОЕ и ЛОКАЛЬНОЕ — от НЕСКОЛЬКИХ ПОПАДАНИЙ
+   *  в ОДНУ доску: HP доски 100; ядро даёт задетой доске ~39:
    *    1-е попадание — вмятина (State_1, HP<75);
    *    2-е — сильный прогиб/сколы (State_2, HP<50);
    *    3-е — СЛОМ, сквозной пролом (State_3, HP≤15) — виден каркас.
-   *  Слом ниже ватерлинии = ТЕЧЬ в отсек; ≥6 сломанных в зоне —
-   *  панель обшивки ВЫРВАНО (каскад, дыра скачком).
+   *  Слом ниже ватерлинии = ТЕЧЬ в отсек. Соседи получают только
+   *  лёгкие вмятины от щепы; каскад «панель вырвано» УБРАН (Task 94):
+   *  ломается только то, что реально задели.
    *  Попадание в палубу (сверху) ломает палубные доски (без течи).
    *  ============================================================ */
-  private hitPlanks(lp: THREE.Vector3, damage: number, belowWL: boolean, shotDir?: THREE.Vector3) {
+  private hitPlanks(lp: THREE.Vector3, damage: number) {
     if (!this.plankHull) return;
     const L = this.preset.length;
     const t = clamp((lp.z + L / 2) / L, 0, 1);
@@ -1646,21 +1748,22 @@ export class Ship {
         hullHalfWidthAt(this.preset, 0.035, lp.y)) + 0.10;
       if (lp.z < -L * 0.46 && !onQFloor && Math.abs(lp.x) < wallHalf) {
         const res = this.plankHull.damageTransom(lp.y, lp.x, damage * 2.6);
-        this.plankHitFx(res, lp, belowWL, shotDir);
+        this.plankHitFx(res, lp);
         return;
       }
     }
-    // ×2.6: одно ядро (11-19) даёт ближайшей доске ~29-49 из 100 HP —
-    // 3 прямых попадания = слом; соседи по поясу — вмятины/прогиб
+    // ×2.6: одно ядро (15) даёт ЗАДЕТОЙ доске ~39 из 100 HP —
+    // 3 прямых попадания = слом; соседи — лишь лёгкие вмятины щепы
     const res = onDeck
       ? this.plankHull.damageDeck(lp.x, lp.z, damage * 2.6)
       : this.plankHull.damageSide(lp.x >= 0 ? 1 : -1, lp.y, lp.z, damage * 2.6);
-    this.plankHitFx(res, lp, belowWL, shotDir);
+    this.plankHitFx(res, lp);
   }
 
-  /** щепа/течь/панель по результату урона досок (борт/палуба/транец) */
-  private plankHitFx(res: { changed: number; broken: PlankRec[]; cascade: boolean },
-    lp: THREE.Vector3, belowWL: boolean, shotDir?: THREE.Vector3) {
+  /** щепа/течь по результату урона досок (борт/палуба/транец).
+   *  Task 94: ломается ОДНА задетая доска — течь на доску поднята
+   *  (дыра 0.48×1.3 м ниже ватерлинии); каскад «панель вырвано» убран */
+  private plankHitFx(res: { changed: number; broken: PlankRec[] }, lp: THREE.Vector3) {
     if (!res.changed) return;
     for (const r of res.broken) {
       const wp = this.tmpV.copy(r.center).applyQuaternion(this.quaternion).add(this.position);
@@ -1670,21 +1773,9 @@ export class Ship {
       spawnSplinterBurst(wp.x, wp.y, wp.z,
         outward, 8 + ((Math.random() * 4) | 0), 1 + ((Math.random() * 2) | 0), this.hullTint);
       if (r.belowWL && this.particles) {
-        // Task 48: разрыв ломает сразу несколько досок — течь на
-        // доску уменьшена, чтобы дыра не открывала «фонтан»
-        this.addLeakAt(0.03 + Math.random() * 0.02, lp);
+        this.addLeakAt(0.10 + Math.random() * 0.04, lp);
         this.particles.splash(wp.x, waterHeightAt(wp.x, wp.z, this.simT) + 0.15, wp.z, 0.8);
       }
-    }
-    if (res.cascade) {
-      // панель обшивки вырвало: доска летит пачкой, двойная течь
-      const surf = Math.max(0.3, this.halfWidthAt(lp.z)) * (lp.x >= 0 ? 1 : -1);
-      const wp = this.tmpV.set(surf, lp.y, lp.z).applyQuaternion(this.quaternion).add(this.position);
-      spawnHullPlate(wp.x, wp.y + 0.2, wp.z,
-        new THREE.Vector3(lp.x >= 0 ? 1 : -1, 0.5, 0), this.hullTint);
-      spawnSplinterBurst(wp.x, wp.y + 0.3, wp.z,
-        shotDir ?? new THREE.Vector3(lp.x >= 0 ? 1 : -1, 0.3, 0), 14, 3, this.hullTint);
-      if (belowWL) this.addLeakAt(0.12, lp);
     }
   }
 
@@ -2412,7 +2503,11 @@ export class Ship {
     // аудит debugPlankSailAudit); визуально неотличимо, геометрия чистая
     const braceTarget = clamp(bt, -0.94, 0.94);
     const bellyBase = (0.35 + 0.95 * windClamp) * (0.15 + 0.85 * polar);
-    const flutterBase = 0.012 * windClamp * (1 + (1 - polar) * 2.2);
+    // Task 94: трепет ВИДИМЫЙ — амплитуда растёт с ветром (до ~0.25 м
+    // на свободной кромке), в левентик парус полощется (×3.6).
+    // Прежние 0.012·windClamp давали ≤6 см — «паруса не шевелятся».
+    // Потолок 0.65 — кромка не выворачивается наизнанку
+    const flutterBase = Math.min(0.65, (0.03 + 0.16 * windClamp) * (1 + (1 - polar) * 2.6));
     // Task 56: ШТОРМ — КЛИВЕРА УБИРАЮТ: энвалоп гребней доходит до
     // 6 м и бьёт в нос, низко вырезанное полотно черпает воду
     // (скрин игрока). Курс-паруса остаются: несущая парусность в
@@ -2446,6 +2541,11 @@ export class Ship {
     const wf = Math.atan2(-Math.cos(this.wind.from), -Math.sin(this.wind.from));
     v.flag.rotation.y = wf - this.heading + Math.PI;
     v.flagMat.uniforms.uTime.value = time;
+    // Task 94: вымпел на топе фок-мачты — стримит по ветру, как флаг
+    if (v.pennant && v.pennantMat) {
+      v.pennant.rotation.y = wf - this.heading + Math.PI;
+      v.pennantMat.uniforms.uTime.value = time;
+    }
 
     // штурвал крутится от руля: D (руль вправо) — по часовой от рулевого
     v.wheel.rotation.z = this.rudder * 2.2;

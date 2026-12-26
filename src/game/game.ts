@@ -805,7 +805,15 @@ export class Game {
       const aspect = w / h;
       const rt = new THREE.WebGLRenderTarget(256, 256);
       const sc = new THREE.Scene();
-      const mat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide });
+      // Task 95: снимок С ОСВЕЩЕНИЕМ (прежде Basic «цвет как есть»):
+      // несветящиеся спрайты выглядели темнее освещённых 3D-деревьев
+      // на границе полос. Свет близок к среднему сцены (солнце 2.6 +
+      // hemi 0.9 дают ~×2.5 к альбедо; здесь фронтальный ключ + заполнение)
+      const mat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
+      const key = new THREE.DirectionalLight(0xfff2dd, 1.9);
+      key.position.set(0.3, 0.8, 1);
+      sc.add(key);
+      sc.add(new THREE.HemisphereLight(0xbfd8e8, 0x3d4a3a, 0.7));
       const mesh = new THREE.Mesh(geo, mat);
       // вид в кадре: центр X/Z, база на y=0 (низ квадра = точка посадки)
       mesh.position.set(-(bb.max.x + bb.min.x) / 2, -bb.min.y, -(bb.max.z + bb.min.z) / 2);
@@ -2830,7 +2838,11 @@ export class Game {
     if (inp.pressed(c.aimStarboard)) {
       if (canDockHere && !this.combat.aim.active && !boardTarget) {
         this.dock();
-      } else if (!boardTarget) {
+      } else {
+        // Task 92: E больше НЕ глотается близким противником —
+        // рудимент времён, когда абордаж висел на E (Task 88 вынес
+        // его на G). Прицел правого борта нужен и в упор к врагу
+        // (жалоба «не срабатывает E для стрельбы, когда близко»)
         this.combat.toggleAim(1);
       }
     }

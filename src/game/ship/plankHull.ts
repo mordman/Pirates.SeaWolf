@@ -64,8 +64,6 @@ export interface PlankRec {
   shape?: [number, number, number, number, number?, number?];
   /** Task 82: seed доски для процедурной древесины (0..1, из id) */
   seed?: number;
-  /** каскад «панель вырвано» уже разыгран для этой доски */
-  cascadeHit?: boolean;
   /** мировая точка (заполняет Ship при создании FX) */
   world?: THREE.Vector3;
 }
@@ -293,7 +291,6 @@ function sideBasis(P: ShipPreset, t: number, y: number, side: 1 | -1,
 export interface PlankDamageResult {
   changed: number;        // сколько досок сменили состояние
   broken: PlankRec[];     // ТОЛЬКО что сломанные (State_3)
-  cascade: boolean;       // вырвало панель обшивки (≥6 в зоне)
 }
 
 /** Task 91: кусок внутренностей корабля (ломается, когда пролом
@@ -387,7 +384,6 @@ export class PlankSystem {
     for (const r of this.records) {
       r.state = 0;
       r.hp = 100;
-      r.cascadeHit = false;
     }
     this.brokenBelowWL.length = 0;
     this.rebuildAll();
@@ -776,13 +772,17 @@ export class PlankSystem {
     // кормовых углах; положение ряда — по ЕДИНОЙ линии transomZ(y)
     const zB = L * (P.flatBow ? 0.497 : 0.495);
     const nStr = strakeCount(P, -L * 0.478, zB);
-    const zAxis = new THREE.Vector3(1, 0, 0);        // ось наклона поясья
-    const qTilt = new THREE.Quaternion().setFromAxisAngle(zAxis, LAP_TILT);
+    // Task 94: наклон внакрой — вокруг ОСИ ДЛИНЫ доски (шаблонная Z).
+    // Прежде qTilt строился вокруг (1,0,0) и правым умножением действовал
+    // вокруг шаблонной X (ТОЛЩИНА): доска перекручивалась в параллелограмм
+    // (торцы ±5.5 см по высоте), и на каждом стыке сегментов оставалась
+    // диагональная щель ~2 см — лучи аудита проваливались сквозь стену
+    const qTilt = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), LAP_TILT);
     // базис: наружу — в корму (−Z), вверх — +Y, длина доски — +X
     _m.makeBasis(
       new THREE.Vector3(0, 0, -1),
       new THREE.Vector3(0, 1, 0),
-      zAxis.clone(),
+      new THREE.Vector3(1, 0, 0),
     );
     const qBase = new THREE.Quaternion().setFromRotationMatrix(_m);
     let idN = 0;
@@ -867,7 +867,11 @@ export class PlankSystem {
     const pos = new Float32Array(vCount * 3);
     const uv = new Float32Array(vCount * 2);
     const col = new Float32Array(vCount * 3);
-    const idx = new Uint16Array(vCount);
+    // Task 94: индекс ПО ЧИСЛУ ВЕРШИН — у больших линкоров (santisima
+    // 100k, victory 92k, soleil 78k вершин на борт) Uint16 ПЕРЕПОЛНЯЛСЯ:
+    // индексы заворачивались через 65535, треугольники ссылались на чужие
+    // вершины — борт рендерился «рваным», доски пропадали целыми поясами
+    const idx = vCount > 65535 ? new Uint32Array(vCount) : new Uint16Array(vCount);
     // Task 82: параметры доски для шейдера древесины (на вершину)
     const aPlank = new Float32Array(vCount * 4);
     const aPlankN = new Float32Array(vCount * 4);
@@ -929,21 +933,20 @@ export class PlankSystem {
   }
 
   // ============================================================
-  // УРОН (Task 48): удар вырезает в обшивке СПЛОШНУЮ дыру — как в
-  // референсе (tearPlank): все доски, ТЕЛО которых попало в радиус
-  // разрыва, ломаются ВМЕСТЕ с первой сломанной. Раньше урон шёл
-  // по ЦЕНТРАМ досок — из-за разбежки стыков ломались доски через
-  // одну и борт превращался в «шахматную доску».
-  //  • дистанция — от ПРЯМОУГОЛЬНИКА доски (rectDist), не от центра:
-  //    ядро, попавшее в кромку, ломает ЭТУ доску, а не соседнюю,
-  //    чей центр оказался ближе;
-  //  • прямой зоне (rectDist < R_TEAR) — полный урон; когда первая
-  //    доска ломается, ВСЕ доски внутри R_TEAR вырываются с корнем —
-  //    непрерывный пролом;
-  //  • кольцо (R_TEAR..R_SPRAY) — частичный урон с спадом (вмятины
-  //    → прогибы → следующее попадание расширяет дыру);
+  // УРОН (Task 94, по заказу игрока): ЛОКАЛЬНЫЙ — ломается ТОЛЬКО
+  // та доска, которую реально задели. Прежде (Task 48) первая
+  // сломанная доска вырывала С КОРНЕМ все доски радиуса разрыва, а
+  // каскад «панель вырвано» добивал зону 2.2 м — попадание уносило
+  // целую секцию обшивки. Теперь:
+  //  • дистанция — от ПРЯМОУГОЛЬНИКА доски (rectDist), не от центра;
+  //  • ядро (~15 см) бьёт в ТОЧКУ: полный урон получают только доски,
+  //    чьё ТЕЛО задето (rectDist < CORE_R); попадание в стык задевает
+  //    обе доски стыка — и только их;
+  //  • кольцо щепы (CORE_R..SPLINTER_R, 0.55 м) — лёгкие вмятины с
+  //    квадратичным спадом до нуля (≤22% урона): соседи НЕ ломаются
+  //    от одного попадания, дыра растёт только от новых попаданий;
   //  • HP 100; state по HP: >75 → 0, 75–50 → 1, 50–15 → 2, ≤15 → 3.
-  //  Прочность досок — из настроек (hpMul: урон и радиус разрыва).
+  //  Прочность досок — из настроек (hpMul делит урон).
   // ============================================================
   /** расстояние от точки (a,b) до ПРЯМОУГОЛЬНИКА доски в её
    *  плоскости (0 — точка внутри доски):
@@ -961,62 +964,70 @@ export class PlankSystem {
     return Math.hypot(da > 0 ? da : 0, db > 0 ? db : 0);
   }
 
-  /** максимальный радиус урона от точки удара (кольцо щепы) */
-  private sprayR(eff: number): number {
-    return this.tearR(eff) + 1.05;
-  }
-
-  /** радиус СПЛОШНОГО разрыва при сломе (растёт с уроном ядра,
-   *  падает с прочностью досок из настроек) */
-  private tearR(eff: number): number {
-    return 0.40 + Math.min(0.55, Math.max(0, eff) * 0.006);
-  }
+  /** Task 94: радиус ПОЛНОГО урона — радиус тела ядра (~8 см).
+   *  Больше нельзя: пояса идут внакрой (нахлёст до 15 см), и кромка
+   *  СОСЕДнего пояса лежит в 9 см от центра доски — радиус 16 см
+   *  задевал её «полным весом», и три попадания ломали три пояса */
+  private readonly coreR = 0.08;
+  /** Task 94: кольцо щепы — вмятины соседям с квадратичным спадом */
+  private readonly splinterR = 0.55;
 
   damageSide(side: 1 | -1, y: number, z: number, dmg: number): PlankDamageResult {
-    const hpMul = Math.max(0.05, PLANK_RULES.hpMul);
-    const R = this.sprayR(dmg / hpMul);
     const cands = this.recsByMesh[side === 1 ? 0 : 1]
       .map(r => ({ r, d: this.rectDist(r, y, z) }))
-      .filter(c => c.d < R)
+      .filter(c => c.d < this.splinterR)
       .sort((a, b) => a.d - b.d);
     return this.applyDamage(cands, dmg, y, z);
   }
 
   damageDeck(x: number, z: number, dmg: number): PlankDamageResult {
-    const hpMul = Math.max(0.05, PLANK_RULES.hpMul);
-    const R = this.sprayR(dmg / hpMul);
     const cands = this.recsByMesh[2]
       .map(r => ({ r, d: this.rectDist(r, x, z) }))
-      .filter(c => c.d < R)
+      .filter(c => c.d < this.splinterR)
       .sort((a, b) => a.d - b.d);
     return this.applyDamage(cands, dmg, x, z);
   }
 
   /** попадание в ТРАНЕЦ: y — высота, x — точка по ширине кормы */
   damageTransom(y: number, x: number, dmg: number): PlankDamageResult {
-    const hpMul = Math.max(0.05, PLANK_RULES.hpMul);
-    const R = this.sprayR(dmg / hpMul);
     const cands = this.recsByMesh[3]
       .map(r => ({ r, d: this.rectDist(r, y, x) }))
-      .filter(c => c.d < R)
+      .filter(c => c.d < this.splinterR)
       .sort((a, b) => a.d - b.d);
     return this.applyDamage(cands, dmg, y, x);
   }
 
+  /** Task 94: перенос «прежних пробоин» при смене модели корпуса
+   *  (Ship.rebuildVisual, Task 92): ломает доски, чьё ТЕЛО в радиусе
+   *  r от точки, БЕЗ урона соседям, щепы и течи — физика удара уже
+   *  учтена до смены модели. Отдельный метод, чтобы локальный урон
+   *  боевых попаданий не размывался «переносными» каскадами */
+  carryBreak(side: 1 | -1, y: number, z: number, r: number): PlankDamageResult {
+    const res: PlankDamageResult = { changed: 0, broken: [] };
+    const mi = side === 1 ? 0 : 1;
+    for (const rec of this.recsByMesh[mi]) {
+      if (rec.state === 3 || this.rectDist(rec, y, z) >= r) continue;
+      rec.hp = 0;
+      rec.state = 3;
+      res.changed++;
+      res.broken.push(rec);
+      if (rec.belowWL) this.brokenBelowWL.push(rec);
+    }
+    if (res.changed) this.rebuild(mi);
+    if (res.broken.length) this.breakInterior(y, z, r + 0.5);
+    return res;
+  }
+
   private applyDamage(cands: { r: PlankRec; d: number }[], dmg: number, y: number, z: number): PlankDamageResult {
-    const res: PlankDamageResult = { changed: 0, broken: [], cascade: false };
+    const res: PlankDamageResult = { changed: 0, broken: [] };
     if (!cands.length) return res;
     const meshIdxOf = (r: PlankRec) => r.cls === 1 ? 2 : r.cls === 2 ? 3 : (r.side === 1 ? 0 : 1);
     const dirty = new Set<number>();
     // прочность досок из настроек: урон делится на множитель
-    const hpMul = Math.max(0.05, PLANK_RULES.hpMul);
-    const eff = dmg / hpMul;
-    const R_TEAR = this.tearR(eff);
-    const R_SPRAY = R_TEAR + 1.05;
-    /** возвращает true, если ЭТОТ вызов сломал доску (state → 3) */
-    const touch = (r: PlankRec, amount: number, forceBreak = false) => {
-      if (amount <= 0 && !forceBreak) return false;
-      r.hp = forceBreak ? 0 : Math.max(0, r.hp - amount);
+    const eff = dmg / Math.max(0.05, PLANK_RULES.hpMul);
+    const touch = (r: PlankRec, amount: number) => {
+      if (amount <= 0) return;
+      r.hp = Math.max(0, r.hp - amount);
       const st = (r.hp > 75 ? 0 : r.hp > 50 ? 1 : r.hp > 15 ? 2 : 3) as 0 | 1 | 2 | 3;
       if (st !== r.state) {
         r.state = st;
@@ -1024,67 +1035,28 @@ export class PlankSystem {
         dirty.add(meshIdxOf(r));
         if (st === 3) {
           res.broken.push(r);
-          if (r.cls !== 1 && r.belowWL) {
-            this.brokenBelowWL.push(r);
-          }
-          return true;
+          if (r.cls !== 1 && r.belowWL) this.brokenBelowWL.push(r);
         }
       }
-      return false;
     };
-    // --- прямой зоне — полный урон, кольцу — с спадом (край дыры
-    // подтачивается: 4-е попадание расширяет разрыв) ---
-    let tore = false;
+    // Task 94: полный урон — ТОЛЬКО доскам, чьё тело задето ядром;
+    // кольцо щепы — лёгкие вмятины с квадратичным спадом. СПЛОШНОГО
+    // разрыва панели и каскада «вырвало секцию» больше нет: ломается
+    // только то, что реально задели, дыра растёт от новых попаданий
     for (const c of cands) {
-      if (c.d >= R_SPRAY) break;
-      if (c.d < R_TEAR) {
-        if (touch(c.r, eff)) tore = true;
-      } else {
-        const fall = 1 - (c.d - R_TEAR) / (R_SPRAY - R_TEAR);
-        touch(c.r, eff * (0.16 + 0.58 * fall));
+      if (c.d < this.coreR) touch(c.r, eff);
+      else {
+        const fall = 1 - (c.d - this.coreR) / (this.splinterR - this.coreR);
+        touch(c.r, eff * 0.22 * fall * fall);
       }
-    }
-    // ============================================================
-    // СПЛОШНОЙ РАЗРЫВ (Task 48, по референсу tearPlank): первая
-    // сломанная доска вырывается С КОРНЕМ — все доски, чьё тело в
-    // радиусе R_TEAR от точки удара, уходят вместе с ней. Пролом
-    // растёт НЕПРЕРЫВНО (все доски подряд), а не «через одну»
-    // ============================================================
-    if (tore) {
-      for (const c of cands) {
-        if (c.d < R_TEAR) touch(c.r, 0, true);
-      }
-    }
-    // ============================================================
-    // КАСКАД «ПАНЕЛЬ ОБШИВКИ ВЫРВАНО»: в зоне 2.2 м вокруг точки
-    // УДАРА накоплено ≥12 СЛОМАННЫХ досок (Task 48: разрыв сам
-    // даёт 8-10, порог поднят — раньше срабатывал с одного разрыва)
-    // — оставшиеся доски зоны получают −46: дыра расширяется
-    // СКАЧКОМ, панель отлетает целиком
-    // ============================================================
-    const mIdx = meshIdxOf(cands[0].r);
-    const hitY = cands[0].r.cls === 1 ? cands[0].r.y : y;
-    const zoneDist = (r: PlankRec) => r.cls === 1
-      ? Math.hypot((r.x - cands[0].r.x) * 1.2, (r.z - z) * 0.9)
-      : r.cls === 2
-        ? Math.hypot((r.y - hitY) * 1.05, (r.x - z) * 0.75)
-        : Math.hypot((r.y - hitY) * 1.05, (r.z - z) * 0.75);
-    const inZone = this.recsByMesh[mIdx].filter(r => zoneDist(r) < 2.2);
-    const brokenInZone = inZone.filter(r => r.state === 3).length;
-    const zoneRest = inZone.filter(r => r.state < 3 && !r.cascadeHit);
-    if (brokenInZone >= 12 && zoneRest.length) {
-      for (const r of zoneRest) {
-        r.cascadeHit = true;
-        touch(r, 46 / hpMul);   // добивание соседей
-      }
-      res.cascade = true;
     }
     for (const mi of dirty) this.rebuild(mi);
     // Task 91: пролом ОТКРЫЛ корпус — снаряд/осколки бьют и по
-    // ВНУТРЕННОСТЯМ: ломаем шпангоуты/бимсы/груз в зоне дыры
+    // ВНУТРЕННОСТЯМ: ломаем шпангоуты/бимсы/груз за дырой (Task 94:
+    // радиус меньше — пролом теперь одна доска, а не панель)
     if (res.broken.length > 0) {
       const hitY = cands[0].r.cls === 1 ? cands[0].r.y : y;
-      this.breakInterior(hitY, z, 1.35 + R_TEAR);
+      this.breakInterior(hitY, z, 1.0);
     }
     return res;
   }
@@ -1333,22 +1305,23 @@ export function buildSkeleton(P: ShipPreset): THREE.Group {
     const w = hw(z, deckY(z)) * 2 - 0.35;
     mk(box, 0x5a432c, 0, deckY(z) - 0.11, z, w, 0.17, 0.22);
   }
-  // переборки отсеков (тройные: границы 4 рядов по длине)
+  // переборки отсеков (тройные: границы 4 рядов по длине).
+  // Task 94: PlaneGeometry УЖЕ лежит в XY (ширина по X, нормаль +Z) —
+  // поперечная стена. Прежде поворот на π/2 вокруг Y разворачивал
+  // ширину вдоль Z: «переборки» становились продольными пластинами
+  // по ДП, а транцевая стена торчала на 4 м ЗА корму
   const wall = new THREE.PlaneGeometry(1, 1);
   for (const fz of [-L * 0.25, 0, L * 0.25]) {
-    const t = (fz + L / 2) / L;
     const w = hw(fz, deckY(fz)) * 2 * 0.82;
     const h = deckY(fz) - yCut - 0.08;
     if (h < 0.4) continue;
-    const qy = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, Math.PI / 2, 0));
-    mk(wall, 0x40301f, 0, (yCut + deckY(fz)) / 2 + 0.02, fz, w, h, 1, qy);
+    mk(wall, 0x40301f, 0, (yCut + deckY(fz)) / 2 + 0.02, fz, w, h, 1);
   }
   // транцевая стена (закрывает корму выше среза)
   {
     const w = hw(-L / 2, deckY(-L / 2)) * 2 * 0.88;
     const h = deckY(-L * 0.44) - yCut + 0.5;
-    const qy = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, Math.PI / 2, 0));
-    mk(wall, 0x3a2c1e, 0, (yCut + 0.1 + deckY(-L * 0.44)) / 2 + 0.2, -L / 2 + 0.30, w, h, 1, qy);
+    mk(wall, 0x3a2c1e, 0, (yCut + 0.1 + deckY(-L * 0.44)) / 2 + 0.2, -L / 2 + 0.30, w, h, 1);
   }
   // груз в трюме: кипы + бочки (видны в проломы)
   const crate = new THREE.BoxGeometry(1, 1, 1);

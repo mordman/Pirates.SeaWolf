@@ -20,8 +20,10 @@ import { textureUrls } from '../assets/textures';
 // ============================================================
 
 const TILE_DEF = 480;        // сторона тайла по умолчанию, м (Task 50: настройка)
-const FAR_SEG = 20;          // дальний тайл: ячейка 24 м
-const NEAR_SEG = 60;         // ближний тайл: ячейка 8 м
+// Task 95: сетка плотнее (24→20 м дальняя, 8→6.7 м ближняя ячейка):
+// силуэт острова глаже, бока без ступеней-зубцов на кромке LOD
+const FAR_SEG = 24;          // дальний тайл: ячейка 20 м
+const NEAR_SEG = 72;         // ближний тайл: ячейка ~6.7 м
 const NEAR_DIST = 900;       // радиус детальных тайлов вокруг игрока
 const SKIRT = 10;            // глубина юбки, м
 const BUILD_PER_FRAME = 4;   // построить тайлов за кадр
@@ -73,15 +75,66 @@ function makeDataTexture(S: number, fill: (i: number, j: number, h: number) => [
   tex.magFilter = THREE.LinearFilter;
   tex.minFilter = THREE.LinearMipmapLinearFilter;
   tex.generateMipmaps = true;
+  // Task 95: анизотропия — чёткость текстуры на скользящих углах
+  // (пляж/склоны с моря прежде «мылились» мипами); three сам клампит
+  // значение к максимуму железа
+  tex.anisotropy = 8;
   tex.needsUpdate = true;
   return tex;
+}
+
+/** Task 95: ПРОЦЕДУРНЫЕ текстуры зон (песок/трава/грязь/скалы) —
+ *  «свои» текстуры по умолчанию, без ссылок: почти нейтральные по
+ *  яркости рисунки (умножаются на цвет вершин биома), но с ЧИТАЕМЫМ
+ *  рисунком материала: рябь песка, штрихи травы, слоистость скал.
+ *  Прежде режим «зоны» без ссылок давал белый 1×1 — голое зерно */
+function makeZoneTexture(kind: 'sand' | 'grass' | 'dirt' | 'rock'): THREE.DataTexture {
+  const S = 256;
+  return makeDataTexture(S, (i, j, v) => {
+    const u = i / S, w = j / S;
+    let r = 1, g = 1, b = 1;
+    if (kind === 'sand') {
+      // рябь от ветра/воды: читаемые полосы + крошка (контраст ±25%)
+      const ripple = 0.5 + 0.5 * Math.sin((w * 22 + vnoise(u * 6, w * 6) * 2.2) * Math.PI * 2);
+      const k = 0.76 + v * 0.26 + ripple * 0.20;
+      r = k * 1.05; g = k * 0.99; b = k * 0.86;
+      if (hash2(i * 1.7 + 3, j * 2.3 + 8) > 0.992) { r = 1.3; g = 1.27; b = 1.16; }
+    } else if (kind === 'grass') {
+      // штрихи травы: вытянутый шум + куртины (контраст ±35%)
+      const blade = vnoise(u * 90, w * 26);
+      const clump = vnoise(u * 7 + 31, w * 7 + 17);
+      const k = 0.68 + blade * 0.42 + clump * 0.22;
+      r = k * 0.88; g = k * 1.06; b = k * 0.80;
+    } else if (kind === 'dirt') {
+      // пятна и комья
+      const patch = vnoise(u * 5 + 71, w * 5 + 43);
+      const k = 0.72 + v * 0.28 + patch * 0.26;
+      r = k * 1.03; g = k * 0.91; b = k * 0.78;
+      if (hash2(i * 4.1 + 29, j * 3.7 + 13) > 0.985) { r = k * 1.25; g = k * 1.2; b = k * 1.1; }
+    } else {
+      // скалы: слоистость + тёмные трещины (контраст ±30%)
+      const strata = 0.5 + 0.5 * Math.sin((w * 9 + vnoise(u * 3, w * 3) * 1.6) * Math.PI * 2);
+      const crack = vnoise(u * 14 + 5, w * 14 + 9);
+      let k = 0.74 + v * 0.26 + strata * 0.24;
+      if (crack < 0.16) k *= 0.5;
+      r = k * 0.97; g = k * 0.97; b = k * 1.0;
+    }
+    // средняя яркость ~1.0 в sRGB: рисунок модулирует цвет вершин,
+    // не затемняет и не выбеливает биом целиком
+    return [
+      Math.min(255, Math.round(Math.max(0, r) * 240)),
+      Math.min(255, Math.round(Math.max(0, g) * 240)),
+      Math.min(255, Math.round(Math.max(0, b) * 240)),
+      255,
+    ];
+  });
 }
 
 /** Процедурная текстура зерна рельефа (Task 36): мелкая крошка +
  *  средние пятна, нейтральный серый вокруг 1.0 (умножается на
  *  цвет вершин). ФИКС: RGBA, 4 байта/пиксель */
 function makeDetailTexture(): THREE.DataTexture {
-  const S = 256;
+  const S = 512;   // Task 95: чёткость вблизи (было 256 — «мыло» на пляже)
   return makeDataTexture(S, (_i, _j, v) => {
     const g = Math.round(255 * Math.max(0, Math.min(1, 0.78 + v * 0.38)));
     return [g, g, g, 255];
@@ -92,7 +145,7 @@ function makeDetailTexture(): THREE.DataTexture {
  *  вершин) + цветные вкрапления — песчаная крошка, тёмные
  *  «трещины», редкие светлые камешки и травяные штрихи */
 function makeAlbedoTexture(): THREE.DataTexture {
-  const S = 256;
+  const S = 512;
   return makeDataTexture(S, (i, j, v) => {
     // базовый нейтральный с лёгким тёплым уклоном
     let r = 236, g = 232, b = 224;
@@ -116,7 +169,7 @@ function makeAlbedoTexture(): THREE.DataTexture {
 
 /** Карта нормалей из поля высот (Sobel, бесшовная завёртка) */
 function makeNormalTexture(): THREE.DataTexture {
-  const S = 256;
+  const S = 512;
   const h = detailHeightField(S);
   const amp = 1.6; // условная высота рельефа в «пикселях»
   return makeDataTexture(S, (i, j) => {
@@ -136,7 +189,7 @@ function makeNormalTexture(): THREE.DataTexture {
 
 /** Карта шероховатости: крошка/трещины матовые, камешки глаже */
 function makeRoughTexture(): THREE.DataTexture {
-  const S = 256;
+  const S = 512;
   return makeDataTexture(S, (i, j, v) => {
     let rr = 0.82 + (v - 0.5) * 0.3;               // 0.67..0.97
     if (hash2(i * 5.1 + 91, j * 4.3 + 17) > 0.987) rr = 0.45; // камешек — глаже
@@ -150,12 +203,6 @@ function makeRoughTexture(): THREE.DataTexture {
 const ZONE_SLOTS = ['sand', 'grass', 'dirt', 'rock'] as const;
 type ZoneSlot = typeof ZONE_SLOTS[number];
 
-/** 1×1 белая текстура — «нейтральная» зона, пока своя не грузится */
-function whiteTexture(): THREE.DataTexture {
-  const t = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1, THREE.RGBAFormat);
-  t.needsUpdate = true;
-  return t;
-}
 
 interface TileRec {
   mesh: THREE.Mesh;
@@ -205,7 +252,8 @@ export class TerrainStreamer {
   private cfg: AssetsSettings;
   /** Task 40: uniforms splat-шейдера зон (после первого рендера) */
   private zoneUniforms: Record<string, THREE.IUniform> | null = null;
-  private zoneWhite = whiteTexture();
+  /** Task 95: процедурные текстуры зон по умолчанию (без ссылок) */
+  private zoneProc: Record<ZoneSlot, THREE.DataTexture>;
   /** Task 38/39: своя текстура рельефа по ссылке — живёт в ОБЩЕМ
    *  реестре textureUrls (слот 'terrain', каталог assets/textures.ts);
    *  здесь — только подписка: по готовности/ошибке пересобираем
@@ -216,6 +264,15 @@ export class TerrainStreamer {
     this.albedoTex = makeAlbedoTexture();
     this.normalTex = makeNormalTexture();
     this.roughTex = makeRoughTexture();
+    this.zoneProc = {
+      sand: makeZoneTexture('sand'),
+      grass: makeZoneTexture('grass'),
+      dirt: makeZoneTexture('dirt'),
+      rock: makeZoneTexture('rock'),
+    };
+    // Task 95: рисунок зон авторен в sRGB — декодировать в шейдере,
+    // иначе байты ~240 читаются как линейные 0.94 и выбеливают биом
+    for (const z of ZONE_SLOTS) this.zoneProc[z].colorSpace = THREE.SRGBColorSpace;
     this.cfg = opts?.textures ?? {
       islandTextures: 'grain', texScale: 7, terrainShader: 'standard',
       roughness: 0.96, metalness: 0, normalStrength: 1, texUrl: '',
@@ -257,16 +314,19 @@ export class TerrainStreamer {
       const std = new THREE.MeshStandardMaterial({ ...common });
       std.roughness = this.cfg.roughness;
       std.metalness = this.cfg.metalness;
+      // Task 95: без ссылки зона берёт ПРОЦЕДУРНУЮ текстуру материала
+      // (рябь песка/штрихи травы/слоистость скал) — режим «зоны»
+      // работает из коробки, а не белым 1×1
       const u = {
         uZoneScale: { value: Math.max(3, this.cfg.texScale) },
-        uSand: { value: textureUrls.get('sand') ?? this.zoneWhite },
-        uGrass: { value: textureUrls.get('grass') ?? this.zoneWhite },
-        uDirt: { value: textureUrls.get('dirt') ?? this.zoneWhite },
-        uRock: { value: textureUrls.get('rock') ?? this.zoneWhite },
-        uSandOn: { value: textureUrls.get('sand') ? 1 : 0 },
-        uGrassOn: { value: textureUrls.get('grass') ? 1 : 0 },
-        uDirtOn: { value: textureUrls.get('dirt') ? 1 : 0 },
-        uRockOn: { value: textureUrls.get('rock') ? 1 : 0 },
+        uSand: { value: textureUrls.get('sand') ?? this.zoneProc.sand },
+        uGrass: { value: textureUrls.get('grass') ?? this.zoneProc.grass },
+        uDirt: { value: textureUrls.get('dirt') ?? this.zoneProc.dirt },
+        uRock: { value: textureUrls.get('rock') ?? this.zoneProc.rock },
+        uSandOn: { value: 1 },
+        uGrassOn: { value: 1 },
+        uDirtOn: { value: 1 },
+        uRockOn: { value: 1 },
       };
       this.zoneUniforms = u;
       std.onBeforeCompile = (sh) => {
@@ -286,7 +346,12 @@ export class TerrainStreamer {
             uniform float uSandOn;
             uniform float uGrassOn;
             uniform float uDirtOn;
-            uniform float uRockOn;`)
+            uniform float uRockOn;
+            // Task 95: value-noise для ОРГАНИЧНЫХ проплешин грязи
+            // (прежние floor-ячейки 5 м давали шахматные квадраты)
+            float zh(vec2 p){ vec3 p3 = fract(vec3(p.xyx)*0.1031); p3 += dot(p3, p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }
+            float zn(vec2 p){ vec2 i=floor(p), f=fract(p); vec2 u=f*f*(3.0-2.0*f);
+              return mix(mix(zh(i),zh(i+vec2(1,0)),u.x), mix(zh(i+vec2(0,1)),zh(i+vec2(1,1)),u.x), u.y); }`)
           .replace('#include <map_fragment>', `
             // ЗОНЫ: песок (пляж/дно) / трава / грязь (проплешины) / скалы (уклон)
             vec2 suv = vWpos.xz / uZoneScale;
@@ -295,15 +360,22 @@ export class TerrainStreamer {
             float sandTop = 2.3 + dith * 1.7;
             float wSand = 1.0 - smoothstep(sandTop - 0.8, sandTop + 0.8, hh);
             float slope = 1.0 - clamp(vWnor.y, 0.0, 1.0);
-            float wRock = smoothstep(0.32, 0.46, slope);
-            float pn = fract(sin(dot(floor(vWpos.xz / 7.0), vec2(45.164, 17.233))) * 43758.5453);
-            float wDirt = (1.0 - wSand) * (1.0 - wRock) * step(0.66, pn) * 0.9;
+            // Task 95: кромка скал рваная по шуму (не линейка по уклону)
+            float rn = fract(sin(dot(floor(vWpos.xz * 0.7), vec2(27.1, 61.7))) * 43758.5453) - 0.5;
+            // Task 95: скалы только на КРУТЫХ гранях (0.38+): прежде
+            // порог 0.30 сыпал серо-тёплые пятна на пологие травяные
+            // склоны; грязь — редкие мелкие проплешины, не 34% суши
+            float wRock = smoothstep(0.38, 0.52, slope + rn * 0.08);
+            float dn = zn(vWpos.xz * 0.055) * 0.7 + zn(vWpos.xz * 0.17) * 0.3;
+            float wDirt = (1.0 - wSand) * (1.0 - wRock) * smoothstep(0.60, 0.74, dn) * 0.85;
             float wGrass = max(0.0, 1.0 - wSand - wRock - wDirt);
+            // Task 95: БЕЗ подъёма ×1.35 — он выбеливал пляж и траву
+            // (текстуры зон теперь sRGB-декодируются, средняя ~0.87)
             vec3 splat = vec3(1.0);
-            splat = mix(splat, texture2D(uSand, suv).rgb * 1.35, wSand * uSandOn);
-            splat = mix(splat, texture2D(uGrass, suv).rgb * 1.35, wGrass * uGrassOn);
-            splat = mix(splat, texture2D(uDirt, suv).rgb * 1.35, wDirt * uDirtOn);
-            splat = mix(splat, texture2D(uRock, suv).rgb * 1.35, wRock * uRockOn);
+            splat = mix(splat, texture2D(uSand, suv).rgb, wSand * uSandOn);
+            splat = mix(splat, texture2D(uGrass, suv).rgb, wGrass * uGrassOn);
+            splat = mix(splat, texture2D(uDirt, suv).rgb, wDirt * uDirtOn);
+            splat = mix(splat, texture2D(uRock, suv).rgb, wRock * uRockOn);
             diffuseColor.rgb *= splat;`);
       };
       mat = std;

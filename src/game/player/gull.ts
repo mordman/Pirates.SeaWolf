@@ -5,9 +5,11 @@ import { waterHeightAt } from '../water/waves';
  * Task 91: РЕЖИМ ЧАЙКИ — «вселение» в птицу над своим кораблём.
  * Камера — за спиной чайки, «как в играх»: мышь вращает камеру,
  * чайка до-доворачивается за её взглядом; WASD — полёт (W/S — темп),
- * колесо — зум. ПОВОДОК: не дальше 100 м от корабля игрока —
- * при удалении чайку ЗАВОРАЧИВАЕТ на корабль (плавный доворот курса
- * к вектору на судно), жёсткий предел 118 м не даёт улететь.
+ * колесо — зум.
+ * Task 93: старт — В СТОРОНЕ от корабля со взглядом камеры НА судно
+ * (из глаз чайки виден корабль), курс — к кораблю; поводок — не
+ * «маятник на судно», а ОРБИТА: дальше 100 м чайку ЗАВОРАЧИВАЕТ по
+ * касательной вокруг корабля (кружит над ним), жёсткий предел 100 м.
  */
 export interface GullDeps {
   worldGroup: THREE.Group;
@@ -70,16 +72,31 @@ export class GullMode {
     this.deps.worldGroup.add(g);
   }
 
-  /** вселение: чайка стартует над палубой (20 м) за кормой */
+  /** сторона орбиты поводка (+1/−1): выбирается по текущему
+   *  поперечному движению чайки относительно корабля */
+  private orbitDir = 1;
+
+  /** вселение. Task 93: чайка стартует НЕ прямо над палубой (корабль
+   *  уходил точно ПОД камеру — «из глаз не видно корабля», плюс
+   *  camYaw вырождался в atan2(0,0)), а в ~45 м от судна на высоте
+   *  28 м; камера — позади чайки со ВЗГЛЯДОМ НА КОРАБЛЬ: первый кадр
+   *  — чайка в центре, корабль внизу впереди. Курс — к кораблю:
+   *  полёт проходит над судном, дальше — орбита поводка */
   start() {
     const ship = this.deps.ship;
-    this.pos.set(ship.position.x, ship.position.y + 20, ship.position.z);
-    // камеру — за кормой корабля (курс чайки = курс судна)
-    this.camYaw = Math.atan2(ship.position.x - this.pos.x, ship.position.z - this.pos.z);
+    const off = Math.PI * 0.25;   // старт в стороне от корабля
+    this.pos.set(
+      ship.position.x + Math.sin(off) * 45,
+      ship.position.y + 28,
+      ship.position.z + Math.cos(off) * 45);
+    // камера позади чайки, взгляд — на корабль (вниз-вперёд)
+    this.camYaw = Math.atan2(this.pos.x - ship.position.x, this.pos.z - ship.position.z);
+    this.camPitch = 0.22;
     this.camDist = 5.2;
     this.camDistSm = 5.2;
     this.speed = 10.5;
-    this.heading = this.camYaw + Math.PI;
+    this.heading = this.camYaw + Math.PI;   // летит к кораблю
+    this.orbitDir = 1;
     this.leash = 0;
     this.phase = 0;
     this.group.visible = true;
@@ -118,17 +135,26 @@ export class GullMode {
     if (!this.active) return;
     const ship = this.deps.ship;
     // ---- ПОВОДОК: дальше 100 м — чайку ЗАВОРАЧИВАЕТ на корабль.
-    // Плавно: сила натяжения растёт с 75 м; курс доворачивается к
-    // вектору на судно, скорость подбавляется. ЖЁСТКИЙ предел —
-    // ровно 100 м из заказа («не далее чем 100 метров от корабля»)
+    // Task 93: не «прямо на судно» (маятник: пролетала над кораблём
+    // и снова удалялась — «непонятно где летает»), а ОРБИТА: курс —
+    // касательная к окружности вокруг корабля (сторона — по текущему
+    // поперечному движению), чайка КРУЖИТ над судном. Жёсткий предел
+    // 100 м не даёт улететь
     const dHome = this.distToShip();
     this.leash = THREE.MathUtils.clamp((dHome - 75) / 12, 0, 1);
     const wantYaw = this.camYaw + Math.PI;
     let target = wantYaw;
     if (this.leash > 0) {
       this._v1.copy(ship.position).sub(this.pos);
-      target = Math.atan2(this._v1.x, this._v1.z);
-      // камеру тоже разворачиваем за курсом «домой» — обзор следует
+      const homeAng = Math.atan2(this._v1.x, this._v1.z);
+      // сторона облёта — по поперечной составляющей текущего курса
+      let side = Math.sin(homeAng - this.heading) >= 0 ? 1 : -1;
+      this.orbitDir = side;
+      // касательная с лёгким прижимом внутрь (0.9·π/2): радиус
+      // стабилизируется ~85-95 м, корабль держится сбоку в поле
+      // зрения камеры
+      target = homeAng - side * Math.PI / 2 * 0.9;
+      // камеру ведём за курсом орбиты — обзор следует за полётом
       let dc = target - (this.camYaw + Math.PI);
       dc = Math.atan2(Math.sin(dc), Math.cos(dc));
       this.camYaw += dc * Math.min(1, dt * 1.6 * this.leash);
@@ -136,7 +162,7 @@ export class GullMode {
       this.warnCd -= dt;
       if (this.warnCd <= 0 && this.leash >= 1) {
         this.warnCd = 6;
-        this.deps.msg('🕊 Чайку уносит от корабля — разворот домой!');
+        this.deps.msg('🕊 Чайка уходит от корабля — кружит на поводке');
       }
     }
     // курс чайки доворачивается к цели (за камерой или «домой»)

@@ -327,7 +327,7 @@ export const QUALITY_PRESETS: Record<QualityPreset, Omit<GraphicsSettings, 'pres
 export const DEFAULT_WIREFRAME: WireframeSettings = { water: false, ships: false, islands: false, vegetation: false };
 
 export const DEFAULT_ASSETS: AssetsSettings = {
-  islandTextures: 'grain',   // зерно по умолчанию (быстро, детализирует рельеф)
+  islandTextures: 'zones',   // Task 95: зоны песка/травы/грязи/скал по умолчанию (процедурные текстуры материалов без ссылок)
   texScale: 7,               // м на повтор — выверенный масштаб зерна
   terrainShader: 'standard', // MeshStandardMaterial — базовый PBR
   roughness: 0.96,           // матовая земля/песок/камень
